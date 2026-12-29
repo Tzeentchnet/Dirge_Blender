@@ -80,6 +80,8 @@ def _model_arguments(operator, state, key):
     operator.shading, operator.join_parts = state.character_shading, state.join_parts
     operator.merge_seams, operator.reflections = state.merge_seams, state.reflections
     operator.markers = state.markers
+    operator.tex_anims, operator.cloth_data = state.tex_anims, state.cloth_data
+    operator.bake_cloth = state.bake_cloth
     operator.root_motion, operator.set_fps = state.root_motion, state.set_fps
 
 
@@ -108,7 +110,8 @@ class DIRGE_PT_model_options(_Child, bpy.types.Panel):
         layout, state = self.layout, context.window_manager.dirge
         layout.use_property_split = True
         layout.use_property_decorate = False
-        for name in ("scale", "detail", "character_shading", "join_parts", "merge_seams", "reflections", "markers"):
+        for name in ("scale", "detail", "character_shading", "join_parts", "merge_seams",
+                     "reflections", "markers", "tex_anims", "cloth_data", "bake_cloth"):
             layout.prop(state, name)
         layout.operator("dirge.game_colours", icon="COLOR")
 
@@ -167,7 +170,9 @@ class DIRGE_PT_levels(_Child, bpy.types.Panel):
         column = layout.column()
         column.use_property_split = True
         column.use_property_decorate = False
-        for name in ("scale", "level_shading", "level_animations"):
+        for name in ("scale", "level_shading", "level_animations", "level_environments",
+                     "level_occluders", "level_collision", "level_eib",
+                     "level_stage", "level_stage_models"):
             column.prop(state, name)
         parts = [p.number for p in state.parts if p.use]
         column = layout.column(align=True)
@@ -176,6 +181,12 @@ class DIRGE_PT_levels(_Child, bpy.types.Panel):
         operator.zone, operator.parts = chosen.number, ",".join(map(str, parts))
         operator.scale, operator.shading = state.scale, state.level_shading
         operator.animations = state.level_animations
+        operator.environments = state.level_environments
+        operator.occluders = state.level_occluders
+        operator.collision = state.level_collision
+        operator.eib = state.level_eib
+        operator.stage = state.level_stage
+        operator.stage_models = state.level_stage_models
         layout.operator("dirge.game_colours", icon="COLOR")
 
 

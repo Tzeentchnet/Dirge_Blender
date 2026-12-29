@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Import CID collision/walk meshes and EIB area-streaming boxes into Blender."""
+import bpy
+import numpy as np
+from mathutils import Matrix
+
+from ..core import collision as core
+from . import common
+
+
+def _wire_box(collection, name, mat_world, bmin, bmax, props=None):
+    """Create a hidden-from-render wireframe box mesh transformed by ``mat_world``."""
+    corners = np.array([
+        [x, y, z]
+        for z in (bmin[2], bmax[2])
+        for y in (bmin[1], bmax[1])
+        for x in (bmin[0], bmax[0])
+    ], float)
+    edges = [
+        (0, 1), (1, 3), (3, 2), (2, 0),
+        (4, 5), (5, 7), (7, 6), (6, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ]
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(corners.tolist(), edges, [])
+    mesh.update()
+    ob = bpy.data.objects.new(name, mesh)
+    ob.matrix_world = Matrix(mat_world.tolist())
+    ob.display_type = "WIRE"
+    ob.hide_render = True
+    if props:
+        for k, v in props.items():
+            ob[k] = v
+    collection.objects.link(ob)
+    return ob
+
+
+def _tri_mesh(collection, name, verts, tris, scale, attrs=None):
+    if not len(tris):
+        return None
+    mesh = common.new_mesh(name, common.points(verts, scale), [tris[:, [0, 2, 1]]])
+    if attrs:
+        for attr_name, values in attrs.items():
+            layer = mesh.attributes.new(attr_name, "INT", "FACE")
+            layer.data.foreach_set("value", np.asarray(values, np.int32))
+    ob = bpy.data.objects.new(name, mesh)
+    ob.display_type = "WIRE"
+    ob.hide_render = True
+    collection.objects.link(ob)
+    return ob
+
+
+def build_chunk(parent_collection, label, cid, eib, scale=0.1, import_cid=True, import_eib=False):
+    """Import one chunk's ``cid`` and/or ``eib`` data. Returns list of created objects."""
+    if (not import_cid or cid is None) and (not import_eib or not eib):
+        return []
+    col = common.collection(label + "_col", parent_collection)
+    out = []
+    if import_cid and cid is not None:
+        col["dirge_cid_version"] = cid.version
+        col["dirge_surf_table_count"] = len(cid.surf_table)
+
+        # Sub-tree-0 tag-0 walk mesh (preserving polygon flags and footstep material words)
+        if cid.walk_polys:
+            wverts = common.points(cid.walk_verts, scale)
+            polys = [list(p.verts)[::-1] for p in cid.walk_polys]
+            mesh = bpy.data.meshes.new(label + "_walk")
+            mesh.from_pydata(wverts.tolist(), [], polys)
+            flags_attr = mesh.attributes.new("dirge_walk_flags", "INT", "FACE")
+            flags_attr.data.foreach_set("value", np.array([p.flags for p in cid.walk_polys], np.int32))
+            mat_attr = mesh.attributes.new("dirge_walk_material", "INT", "FACE")
+            mat_attr.data.foreach_set("value", np.array([p.material for p in cid.walk_polys], np.int32))
+            mesh.update()
+            ob = bpy.data.objects.new(label + "_walk", mesh)
+            ob.display_type = "WIRE"
+            ob.hide_render = True
+            col.objects.link(ob)
+            out.append(ob)
+
+        # Raycast / visibility collision (sub-tree 1, excluding primitives)
+        if len(cid.triangles):
+            ray_sel = (cid.subtree == 1) & (cid.source != core.SRC_PRIM)
+            if ray_sel.any():
+                ob = _tri_mesh(col, label + "_raycast", cid.vertices, cid.triangles[ray_sel], scale, {
+                    "dirge_mask": cid.mask[ray_sel],
+                    "dirge_surf_index": cid.surf_index[ray_sel],
+                })
+                if ob:
+                    out.append(ob)
+
+            # Inline v2 geometry
+            inl_sel = cid.source == core.SRC_INLINE
+            if inl_sel.any():
+                ob = _tri_mesh(col, label + "_inline", cid.vertices, cid.triangles[inl_sel], scale)
+                if ob:
+                    out.append(ob)
+
+            # Oriented primitives (tag-1)
+            prim_sel = cid.source == core.SRC_PRIM
+            if prim_sel.any():
+                ob = _tri_mesh(col, label + "_primitives", cid.vertices, cid.triangles[prim_sel], scale, {
+                    "dirge_subtree": cid.subtree[prim_sel],
+                    "dirge_class": cid.mask[prim_sel],
+                })
+                if ob:
+                    out.append(ob)
+
+    if import_eib and eib:
+        eib_col = common.collection(label + "_eib", col)
+        for box in eib:
+            try:
+                inv = np.linalg.inv(box.matrix)
+            except np.linalg.LinAlgError:
+                continue
+            mat_b = common.transform(inv, scale)
+            props = {
+                "dirge_eib_index": box.index,
+                "dirge_eib_type": box.box_type,
+                "dirge_eib_flags": box.flags,
+                "dirge_eib_chunks": "%02x,%02x" % box.chunks,
+            }
+            out.append(_wire_box(eib_col, "%s_eib_%02d_%02x_%02x" % (label, box.index, box.chunks[0], box.chunks[1]),
+                                 mat_b, (-0.5, -0.5, -0.5), (0.5, 0.5, 0.5), props))
+    return out
+
+
+def build(context, catalog, zone, chunks=None, scale=0.1, import_cid=True, import_eib=False):
+    """Standalone import of collision and EIB boxes for a zone."""
+    label = "z%03d" % zone.number
+    root = common.collection("%s %s Collision" % (label, zone.name), context.scene.collection)
+    out = []
+    numbers = [n for n in (chunks if chunks is not None else zone.chunks) if n in zone.chunks]
+    for number in numbers:
+        if not catalog.has_collision(zone.number, number):
+            continue
+        cid, eib = catalog.collision(zone.number, number)
+        out += build_chunk(root, "%s_c%02x" % (label, number), cid, eib,
+                           scale=scale, import_cid=import_cid, import_eib=import_eib)
+    return out

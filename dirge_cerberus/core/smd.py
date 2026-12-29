@@ -7,9 +7,38 @@ import numpy as np
 from . import container, vif
 
 MAGIC = b"SM2\0"
-ALPHA_TEST = 0x02          # descriptor flag: cut out / blended by texture alpha
+ALPHA_TEST = 0x02          # descriptor flag: cut out / blended by texture alpha (AREF 100)
 ENVIRONMENT = 0x60         # descriptor flags: reflection pass drawn over the base pass
+GS_AREF = 100              # FUN_005b19b8: TEST 0x5364d -> ATE GEQUAL AREF 100
 POOL = 256
+
+
+class ClothGroup:
+    """One simulated cloth group from ``P+0x24`` (``FUN_005b0d30``)."""
+    __slots__ = ("gravity", "blend", "damping", "verts", "pinned",
+                 "ca", "cb", "pa", "pb", "rest")
+
+    def __init__(self, gravity, blend, damping, verts, pinned, ca, cb, pa, pb, rest):
+        self.gravity = float(gravity)
+        self.blend = float(blend)
+        self.damping = float(damping)
+        self.verts = verts          # np.ndarray [nv] cloth vertex indices
+        self.pinned = pinned        # np.ndarray [nv] bool
+        self.ca = ca                # np.ndarray [nc] endpoint A cloth vertex index
+        self.cb = cb                # np.ndarray [nc] endpoint B cloth vertex index
+        self.pa = pa                # np.ndarray [nc] bool
+        self.pb = pb                # np.ndarray [nc] bool
+        self.rest = rest            # np.ndarray [nc] rest lengths
+
+    def to_dict(self):
+        return {
+            "gravity": self.gravity,
+            "blend": self.blend,
+            "damping": self.damping,
+            "vertex_count": len(self.verts),
+            "pinned_count": int(np.sum(self.pinned)),
+            "constraint_count": len(self.rest),
+        }
 
 
 class MeshError(Exception):
@@ -18,7 +47,8 @@ class MeshError(Exception):
 
 class Draw:
     """A run of triangles that share one material."""
-    __slots__ = ("slot", "environment", "flags", "group", "deferred", "indices", "uv", "colour")
+    __slots__ = ("slot", "environment", "flags", "group", "deferred", "draw_order",
+                 "indices", "uv", "colour")
 
     @property
     def alpha_test(self):
@@ -34,7 +64,7 @@ class Mesh:
 
     ``influences`` holds (vertex, bone, weight) as three arrays; ``draws`` index ``positions``."""
     __slots__ = ("name", "variant", "positions", "normals", "influences", "draws", "cloth",
-                 "spread", "problems")
+                 "cloth_groups", "cloth_vertex_map", "spread", "problems")
 
     @property
     def triangle_count(self):
@@ -131,10 +161,50 @@ def _cloth_skin(buf, base, world, vertices):
     return out
 
 
+def _cloth_groups(buf, base, end, count):
+    """Parse ``count`` cloth simulation groups from ``P+0x24`` (``FUN_005b0d30``)."""
+    groups = []
+    if count <= 0 or base + 0x28 > end:
+        return groups
+    table_rel = struct.unpack_from("<I", buf, base + 0x24)[0]
+    table = base + table_rel
+    if not table_rel or table + 4 * count > end:
+        return groups
+    for gi in range(count):
+        g_rel = struct.unpack_from("<I", buf, table + 4 * gi)[0]
+        g = base + g_rel
+        if not g_rel or g + 0x20 > end:
+            continue
+        gravity, blend, damping = struct.unpack_from("<3f", buf, g)
+        nc, nv = struct.unpack_from("<2h", buf, g + 0x12)
+        if nc < 0 or nv <= 0 or g + 0x20 + nc * 8 + nv * 2 > end:
+            continue
+        lst = struct.unpack_from("<%dH" % nv, buf, g + 0x20 + nc * 8)
+        verts = np.array([x & 0x7FFF for x in lst], int)
+        pinned = np.array([bool(x & 0x8000) for x in lst], bool)
+        ca, cb, pa, pb, rest = [], [], [], [], []
+        for k in range(nc):
+            a_idx, b_idx = buf[g + 0x20 + 8 * k], buf[g + 0x21 + 8 * k]
+            rlen = struct.unpack_from("<f", buf, g + 0x24 + 8 * k)[0]
+            if a_idx < nv and b_idx < nv:
+                ca.append(lst[a_idx] & 0x7FFF)
+                cb.append(lst[b_idx] & 0x7FFF)
+                pa.append(bool(lst[a_idx] & 0x8000))
+                pb.append(bool(lst[b_idx] & 0x8000))
+                rest.append(rlen)
+        groups.append(ClothGroup(
+            gravity, blend, damping, verts, pinned,
+            np.array(ca, int), np.array(cb, int),
+            np.array(pa, bool), np.array(pb, bool),
+            np.array(rest, float)))
+    return groups
+
+
 def _add_cloth(buf, base, group, pool, cloth):
     """Copy the cloth vertices a group uses into its pool. The group lists {slot, vertex}
-    pairs, slot 0xff meaning that it does not use that vertex."""
+    pairs, slot 0xff meaning that it does not use that vertex. Returns {slot: cloth_vertex}."""
     count, table = struct.unpack_from("<2I", buf, group + 0x10)
+    mapping = {}
     for i in range(count):
         slot, vertex = struct.unpack_from("<2H", buf, base + table + 4 * i)
         if slot >= 0xFF or vertex not in cloth:
@@ -144,6 +214,8 @@ def _add_cloth(buf, base, group, pool, cloth):
         pool.position[slot] = sum(w * p for _b, w, p, _n in parts)
         pool.normal[slot] = sum(w * n for _b, w, _p, n in parts)
         pool.seen[slot] = True
+        mapping[slot] = vertex
+    return mapping
 
 
 def _descriptors(buf, base, group):
@@ -201,6 +273,8 @@ def load_mesh(buf, chunk, world):
     table, = struct.unpack_from("<I", buf, base + 0x20)
     records, cloth_vertices, cloth_groups = struct.unpack_from("<3h", buf, base + 0x0C)
     mesh.cloth = records > 0 and cloth_groups > 0
+    mesh.cloth_groups = _cloth_groups(buf, base, chunk.end, cloth_groups) if mesh.cloth else []
+    mesh.cloth_vertex_map = {}
 
     starts = [base + o for o in struct.unpack_from("<%dI" % groups, buf, base + table)]
     described = [_descriptors(buf, base, g) for g in starts]
@@ -213,11 +287,13 @@ def load_mesh(buf, chunk, world):
     cloth = _cloth_skin(buf, base, world, cloth_vertices) if mesh.cloth else None
     for number, group in enumerate(starts):
         pool = _skin_batches(buf, base, group, world, mesh.problems)
-        if cloth:
-            _add_cloth(buf, base, group, pool, cloth)
+        slot_to_cloth = _add_cloth(buf, base, group, pool, cloth) if cloth else {}
         remap = np.full(POOL, -1)
         live = np.flatnonzero(pool.seen)
         remap[live] = np.arange(len(live)) + used
+        for s, cv in slot_to_cloth.items():
+            if remap[s] >= 0:
+                mesh.cloth_vertex_map[int(remap[s])] = int(cv)
         positions.append(pool.position[live])
         normals.append(pool.normal[live])
         for s in live:
@@ -233,9 +309,12 @@ def load_mesh(buf, chunk, world):
         used += len(live)
 
         group_flags = struct.unpack_from("<H", buf, group)[0]
+        # FUN_005b2550: deferred groups (bit 0) go into 32 LIFO buckets (word & 0x3e) >> 1.
+        bucket = (group_flags & 0x3E) >> 1
+        draw_order = (1, bucket, -number) if (group_flags & 1) else (0, number, 0)
         for off, vif_start in described[number]:
             d = Draw()
-            d.group, d.deferred = number, bool(group_flags & 1)
+            d.group, d.deferred, d.draw_order = number, bool(group_flags & 1), draw_order
             d.slot, d.environment, d.flags = buf[base + off], buf[base + off + 2], buf[base + off + 4]
             d.slot = -1 if d.slot == 0xFF else d.slot
             end = min([base + v for v in after.get(vif_start, ())]

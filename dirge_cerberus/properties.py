@@ -87,6 +87,12 @@ class DirgeState(bpy.types.PropertyGroup):
                               description="Add the reflection maps to shiny materials")
     markers: BoolProperty(name="Attachment Points", default=False,
                           description="Add empties where the game attaches weapons and effects")
+    tex_anims: BoolProperty(name="Texture Animations", default=True,
+                            description="Import face eye/mouth flipbooks (texanm.tad) as packed atlases")
+    cloth_data: BoolProperty(name="Cloth Data", default=True,
+                             description="Create pin vertex group and store PS2 cloth parameters")
+    bake_cloth: BoolProperty(name="Bake Cloth Simulation", default=False,
+                             description="Bake exact PS2 cloth settle windows as shape keys when importing clips")
 
     clip_source: EnumProperty(name="Animations", update=refresh_clips, items=[
         ("OWN", "Own", "Animations stored with this model"),
@@ -105,6 +111,18 @@ class DirgeState(bpy.types.PropertyGroup):
     level_animations: BoolProperty(name="Animations", default=True,
                                    description="Import moving pieces and scrolling textures. Pieces that a "
                                                "script starts get a muted NLA track")
+    level_environments: BoolProperty(name="Environment Light & Fog", default=True,
+                                     description="Import BMD slot-0 directional sun light and fog/clip metadata")
+    level_occluders: BoolProperty(name="Occluder Quads", default=False,
+                                  description="Import BMD occluder quads as a hidden wireframe mesh")
+    level_collision: BoolProperty(name="Collision & Walk Mesh", default=False,
+                                  description="Import CID walk mesh, raycast geometry, and primitives")
+    level_eib: BoolProperty(name="Area Streaming Boxes", default=False,
+                            description="Import EIB streaming trigger volumes as wireframe boxes")
+    level_stage: BoolProperty(name="Stage Placements", default=False,
+                              description="Import actor placements, triggers, ladders, gimmicks, and sound volumes")
+    level_stage_models: BoolProperty(name="Spawn Stage Models", default=False,
+                                     description="Instance character and gimmick models at stage placements")
 
     scale: FloatProperty(name="Scale", default=0.1, min=0.0001, max=100.0, precision=4,
                          description="Metres for one game unit. A soldier is about 19 units tall")

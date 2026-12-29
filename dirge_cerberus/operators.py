@@ -15,18 +15,23 @@ from bpy_extras.io_utils import ImportHelper
 
 from . import session
 from .build import character as build_character
+from .build import collision as build_collision
 from .build import common
 from .build import level as build_level
+from .build import stage as build_stage
 from .catalog import rig
 from .core.archive import ArchiveError
+from .core.collision import CollisionError
 from .core.level import LevelError
 from .core.motion import MotionError
 from .core.skeleton import SkeletonError
 from .core.smd import MeshError
+from .core.stage import StageError
+from .core.tad import TadError
 from .properties import SHADING
 
-_ERRORS = (ArchiveError, SkeletonError, MeshError, MotionError, LevelError, KeyError, ValueError,
-           struct.error, OSError)
+_ERRORS = (ArchiveError, SkeletonError, MeshError, MotionError, LevelError, CollisionError,
+           StageError, TadError, KeyError, ValueError, struct.error, OSError)
 
 
 def _text(error):
@@ -163,8 +168,14 @@ CLIPS = [("NONE", "None", "Only the model"), ("SELECTED", "Selected", "The anima
          ("ALL", "All", "Every animation of the list")]
 
 
-def _import_clips(context, catalog, armature, character, refs, root_motion, set_fps):
-    skeleton = rig(catalog.model(character))[0]
+def _import_clips(context, catalog, armature, character, refs, root_motion, set_fps,
+                  bake_cloth=False, meshes=()):
+    model_buf = catalog.model(character)
+    skeleton = rig(model_buf)[0]
+    parts = None
+    if bake_cloth and meshes:
+        from .core import smd as core_smd
+        parts = core_smd.load(model_buf, skeleton, 0)
     refs = [r for r in refs if r.bones == skeleton.count]
     first = None
     window = context.window_manager
@@ -176,6 +187,8 @@ def _import_clips(context, catalog, armature, character, refs, root_motion, set_
                 armature, skeleton, clip, "%s_%s" % (armature.get(build_character.CHARACTER, character.key), ref.name),
                 root_motion=root_motion)
             made[0]["dirge_source"] = "%08x/%d %s" % (ref.code, ref.index, ref.source)
+            if parts and clip.cloth_flag == 2:
+                build_character.bake_cloth_action(armature, meshes, parts, skeleton, clip)
             first = first or (made, clip)
             window.progress_update(i)
     finally:
@@ -234,6 +247,9 @@ class DIRGE_OT_import_character(_Import, _Clips, bpy.types.Operator):
     merge_seams: BoolProperty(name="Merge Seams", default=True)
     reflections: BoolProperty(name="Reflections", default=True)
     markers: BoolProperty(name="Attachment Points", default=False)
+    tex_anims: BoolProperty(name="Texture Animations", default=True)
+    cloth_data: BoolProperty(name="Cloth Data", default=True)
+    bake_cloth: BoolProperty(name="Bake Cloth Simulation", default=False)
 
     def run(self, context, catalog):
         character = catalog.character(self.key)
@@ -241,8 +257,10 @@ class DIRGE_OT_import_character(_Import, _Clips, bpy.types.Operator):
         armature, meshes = build_character.build(context, catalog, character, {
             "scale": self.scale, "variant": self.detail, "shading": self.shading,
             "join_parts": self.join_parts, "merge_seams": self.merge_seams,
-            "reflections": self.reflections, "markers": self.markers})
-        count = _import_clips(context, catalog, armature, character, refs, self.root_motion, self.set_fps)
+            "reflections": self.reflections, "markers": self.markers,
+            "tex_anims": self.tex_anims, "cloth_data": self.cloth_data})
+        count = _import_clips(context, catalog, armature, character, refs, self.root_motion, self.set_fps,
+                              bake_cloth=self.bake_cloth, meshes=meshes)
         if not meshes:
             self.report({"WARNING"}, "%s has bones but no geometry" % character.key)
         return "Imported %s%s" % (character.title, " with %d animations" % count if count else "")
@@ -303,6 +321,12 @@ class DIRGE_OT_import_level(_Import, bpy.types.Operator):
     scale: FloatProperty(name="Scale", default=0.1, min=0.0001, max=100.0)
     shading: EnumProperty(name="Shading", items=SHADING, default="UNLIT")
     animations: BoolProperty(name="Animations", default=True)
+    environments: BoolProperty(name="Environment Light & Fog", default=True)
+    occluders: BoolProperty(name="Occluder Quads", default=False)
+    collision: BoolProperty(name="Collision & Walk Mesh", default=False)
+    eib: BoolProperty(name="Area Streaming Boxes", default=False)
+    stage: BoolProperty(name="Stage Placements", default=False)
+    stage_models: BoolProperty(name="Spawn Stage Models", default=False)
 
     def run(self, context, catalog):
         zone = catalog.zone(self.zone)
@@ -314,8 +338,22 @@ class DIRGE_OT_import_level(_Import, bpy.types.Operator):
         window.progress_begin(0, 1)
         try:
             builder, objects = build_level.build(context, catalog, zone, parts, {
-                "scale": self.scale, "shading": self.shading, "animations": self.animations},
+                "scale": self.scale, "shading": self.shading, "animations": self.animations,
+                "environments": self.environments, "occluders": self.occluders},
                 window.progress_update)
+            if self.collision or self.eib:
+                numbers = [n for n in (parts if parts is not None else zone.chunks) if n in zone.chunks]
+                for number in numbers:
+                    if catalog.has_collision(zone.number, number):
+                        cid, eib_boxes = catalog.collision(zone.number, number)
+                        objects += build_collision.build_chunk(
+                            builder.collection, "%s_c%02x" % (builder.label, number),
+                            cid, eib_boxes, scale=self.scale,
+                            import_cid=self.collision, import_eib=self.eib)
+            if self.stage and catalog.has_stage(zone.number):
+                objects += build_stage.build(
+                    context, catalog, zone, scale=self.scale,
+                    spawn_models=self.stage_models, parent_collection=builder.collection)
         finally:
             window.progress_end()
         if builder.missing:
@@ -325,6 +363,44 @@ class DIRGE_OT_import_level(_Import, bpy.types.Operator):
             if area.type == "VIEW_3D":                     # levels are large: look far enough
                 area.spaces.active.clip_end = max(area.spaces.active.clip_end, 50000 * self.scale)
         return "Imported %s: %d objects" % (zone.name, len(objects))
+
+
+class DIRGE_OT_import_collision(_Import, bpy.types.Operator):
+    """Import CID collision/walk meshes and EIB area streaming boxes for a zone"""
+    bl_idname = "dirge.import_collision"
+    bl_label = "Import Dirge of Cerberus Collision"
+
+    zone: IntProperty(name="Zone", description="Number of the zone, such as 128 for Kalm")
+    parts: StringProperty(name="Parts", options={"SKIP_SAVE"},
+                          description="Numbers of the parts to import, separated by commas. Empty: all")
+    scale: FloatProperty(name="Scale", default=0.1, min=0.0001, max=100.0)
+    collision: BoolProperty(name="Collision & Walk Mesh", default=True)
+    eib: BoolProperty(name="Area Streaming Boxes", default=True)
+
+    def run(self, context, catalog):
+        zone = catalog.zone(self.zone)
+        parts = [int(p, 0) for p in self.parts.split(",") if p.strip()] or None
+        objects = build_collision.build(context, catalog, zone, parts, scale=self.scale,
+                                        import_cid=self.collision, import_eib=self.eib)
+        return "Imported %s collision: %d objects" % (zone.name, len(objects))
+
+
+class DIRGE_OT_import_stage(_Import, bpy.types.Operator):
+    """Import stage placements, triggers, ladders, gimmicks and sound volumes for a zone"""
+    bl_idname = "dirge.import_stage"
+    bl_label = "Import Dirge of Cerberus Stage"
+
+    zone: IntProperty(name="Zone", description="Number of the zone, such as 128 for Kalm")
+    scale: FloatProperty(name="Scale", default=0.1, min=0.0001, max=100.0)
+    spawn_models: BoolProperty(name="Spawn Stage Models", default=False)
+
+    def run(self, context, catalog):
+        zone = catalog.zone(self.zone)
+        if not catalog.has_stage(zone.number):
+            raise ValueError("Zone %d has no stage file" % zone.number)
+        objects = build_stage.build(context, catalog, zone, scale=self.scale,
+                                    spawn_models=self.spawn_models)
+        return "Imported %s stage: %d objects" % (zone.name, len(objects))
 
 
 # -- helpers ------------------------------------------------------------------
@@ -360,7 +436,8 @@ class DIRGE_OT_game_colours(bpy.types.Operator):
 
 
 _classes = (DIRGE_OT_open_disc, DIRGE_OT_import_character, DIRGE_OT_import_animation,
-            DIRGE_OT_import_level, DIRGE_OT_tick, DIRGE_OT_game_colours)
+            DIRGE_OT_import_level, DIRGE_OT_import_collision, DIRGE_OT_import_stage,
+            DIRGE_OT_tick, DIRGE_OT_game_colours)
 
 
 def _menu(self, _context):

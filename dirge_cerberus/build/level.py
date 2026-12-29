@@ -11,7 +11,8 @@ from . import common, materials
 
 ZONE, CHUNK, NODE = "dirge_zone", "dirge_chunk", "dirge_node"
 
-DEFAULTS = {"scale": 0.1, "shading": "UNLIT", "animations": True, "weld": True}
+DEFAULTS = {"scale": 0.1, "shading": "UNLIT", "animations": True, "weld": True,
+            "environments": True, "occluders": False}
 
 
 class Builder:
@@ -22,19 +23,21 @@ class Builder:
         self.label = "z%03d" % zone.number
         self.collection = common.collection("%s %s" % (self.label, zone.name), context.scene.collection)
         self._images, self._materials = {}, {}
+        self._env_imported = False
         self.missing = set()
 
     # -- materials -----------------------------------------------------------
 
-    def _image(self, number):
-        if number not in self._images:
+    def _image(self, number, raw_alpha=False):
+        cache_key = (number, bool(raw_alpha))
+        if cache_key not in self._images:
             decoded = self.catalog.level_texture(self.zone.number, number)
             if decoded is None:
                 self.missing.add(number)
             source = "z%03d/%02x" % (self.zone.number, number)
-            self._images[number] = decoded and materials.image(
-                decoded, source, "%s_%02x" % (self.label, number))
-        return self._images[number]
+            self._images[cache_key] = decoded and materials.image(
+                decoded, source, "%s_%02x" % (self.label, number), raw_alpha=raw_alpha)
+        return self._images[cache_key]
 
     def _key(self, level, chain):
         """What makes two chains look alike."""
@@ -42,12 +45,13 @@ class Builder:
         second = None
         if chain.crossfade and chain.second < len(level.textures):
             second = level.textures[chain.second]
-        return first, second, chain.blend, chain.two_sided
+        aref = chain.alpha_ref if chain.blend == core.ALPHA else None
+        return first, second, chain.blend, chain.two_sided, aref
 
     def _material(self, key, private=None):
         """Material for a key; ``private`` names one that an animation will drive."""
         if (key, private) not in self._materials:
-            first, second, blend, two_sided = key
+            first, second, blend, two_sided, aref = key
             name = "%s_%s" % (self.label, "%02x" % first if first is not None else "plain")
             if second is not None:
                 name += "_%02x" % second
@@ -57,10 +61,15 @@ class Builder:
                 name += "_2s"
             if private:
                 name = "%s_%s" % (name, private)
+            raw_alpha = blend == core.ADD
+            alpha_scale = (255.0 / 128.0) if raw_alpha else 1.0
+            alpha_ref = (aref / 128.0) if aref is not None else None
             self._materials[key, private] = materials.build(
-                name, self._image(first) if first is not None else None, blend, self.options["shading"],
-                second=self._image(second) if second is not None else None,
-                two_sided=two_sided, scroll=private is not None)
+                name, self._image(first, raw_alpha=raw_alpha) if first is not None else None,
+                blend, self.options["shading"],
+                second=self._image(second, raw_alpha=raw_alpha) if second is not None else None,
+                two_sided=two_sided, scroll=private is not None,
+                alpha_scale=alpha_scale, alpha_ref=alpha_ref)
         return self._materials[key, private]
 
     # -- geometry --------------------------------------------------------------
@@ -159,7 +168,59 @@ class Builder:
                 private = "%02x_s%02d" % (number, i)
                 used = [m for (_key, p), m in self._materials.items() if p == private]
                 self._scroll("%s_s%02d" % (name, i), tracks, used)
+        if self.options.get("environments", True) and not self._env_imported and level.environments:
+            out += self._import_environment(level.environments[0])
+            self._env_imported = True
+        if self.options.get("occluders", False) and level.occluders:
+            out.append(self._import_occluders(collection, name, level.occluders))
         return out
+
+    def _import_environment(self, env):
+        """Create a directional SUN light and record BMD slot-0 fog/clip/ambient metadata."""
+        self.collection["dirge_env_light_col_a"] = list(env.light_col_a)
+        self.collection["dirge_env_light_col_b"] = list(env.light_col_b)
+        self.collection["dirge_env_fog_enabled"] = env.fog_enabled
+        self.collection["dirge_env_fog_col"] = list(env.fog_col)
+        self.collection["dirge_env_fog_near"] = float(env.fog_near * self.scale)
+        self.collection["dirge_env_fog_far"] = float(env.fog_far * self.scale)
+        self.collection["dirge_env_fog_floor"] = float(env.fog_floor)
+        self.collection["dirge_env_clip_near"] = float(env.clip_near * self.scale)
+        self.collection["dirge_env_clip_far"] = float(env.clip_far * self.scale)
+        direction = np.asarray(env.light_dir1, float)
+        norm = float(np.linalg.norm(direction))
+        if norm < 1e-6:
+            return []
+        # FUN_0026afe8 negates light_dir1 to point toward the light source.
+        to_light = common.points((-direction / norm)[None, :], 1.0)[0]
+        ldata = bpy.data.lights.new("%s_sun" % self.label, "SUN")
+        ldata.color = tuple(c / 255.0 for c in env.light_col_a)
+        ldata.energy = 2.0
+        sun = bpy.data.objects.new("%s_sun" % self.label, ldata)
+        sun.hide_render = self.options["shading"] == "UNLIT"
+        # Align Blender SUN's -Z axis to -to_light (light shines along -Z).
+        from mathutils import Vector
+        sun.rotation_euler = Vector((0.0, 0.0, -1.0)).rotation_difference(Vector((-to_light).tolist())).to_euler()
+        self.collection.objects.link(sun)
+        return [sun]
+
+    def _import_occluders(self, collection, name, quads):
+        """Import BMD occluder quads (+0x18) as a hidden-from-render wireframe mesh."""
+        verts = []
+        edges = []
+        for q in quads:
+            b = len(verts)
+            pts = common.points(np.asarray(q, float), self.scale)
+            # Strip order 0, 1, 2, 3 -> quad boundary loop 0-1-3-2-0
+            verts.extend(pts.tolist())
+            edges.extend([(b + 0, b + 1), (b + 1, b + 3), (b + 3, b + 2), (b + 2, b + 0)])
+        mesh = bpy.data.meshes.new("%s_occluders" % name)
+        mesh.from_pydata(verts, edges, [])
+        mesh.update()
+        ob = bpy.data.objects.new("%s_occluders" % name, mesh)
+        ob.display_type = "WIRE"
+        ob.hide_render = True
+        collection.objects.link(ob)
+        return ob
 
     # -- animation ---------------------------------------------------------------
 

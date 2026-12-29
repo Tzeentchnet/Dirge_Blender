@@ -101,9 +101,11 @@ bpy.ops.dirge.import_level(zone=128, parts="0,3")                   # empty part
 
 - Tested with the US release (SLUS-21419). Other releases may work, but have not been tried.
 - Names were given by looking at the models, because the game keeps them encrypted. Unclear ones only have a number.
-- Capes and fur follow the animated bones; the game's short cloth simulation is not reproduced.
-- Reflections are an approximation.
-- Collision, fog, lights, effects, sound and the placement of characters are not imported.
+- Capes and fur create `dirge_cloth_pin` vertex groups and store exact PS2 cloth parameters; enable *Bake Cloth Simulation* to bake settle windows as shape keys when importing clips.
+- Reflections are an approximation (exact SMD env-map UV math is still open).
+- *Texture Animations* (`texanm.tad`) import one packed flipbook atlas per target material slot (preferring `@` autoplay tracks such as blinks).
+- Collision/walk meshes (`cid`), area-streaming boxes (`eib`), BMD occluder quads, environment light/fog metadata, and stage placements (`06ZZ0001`) can be imported via the Levels panel or `bpy.ops.dirge.import_collision` / `bpy.ops.dirge.import_stage`.
+- Effects, sound playback, and `mod` v0x12+ trailer events are not imported.
 
 ## How it works
 

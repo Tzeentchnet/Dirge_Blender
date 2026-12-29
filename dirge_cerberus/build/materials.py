@@ -5,18 +5,45 @@ import bpy
 SOURCE = "dirge_source"            # custom property that ties data to the file it came from
 
 
-def image(decoded, source, name):
-    """Blender image of a decoded texture; an image already made from ``source`` is reused."""
+def image(decoded, source, name, raw_alpha=False):
+    """Blender image of a decoded texture; an image already made from ``source`` is reused.
+
+    ``raw_alpha`` stores PS2 alpha bytes verbatim (0..255 -> 0..1) so shaders can multiply
+    by ``255/128`` to keep additive brightness above 1.0 inside packed PNGs."""
     for im in bpy.data.images:
-        if im.get(SOURCE) == source and tuple(im.size) == decoded.size:
+        if (im.get(SOURCE) == source and tuple(im.size) == decoded.size
+                and bool(im.get("dirge_raw_alpha", False)) == bool(raw_alpha)):
             return im
     width, height = decoded.size
     im = bpy.data.images.new(name, width, height, alpha=True)
     im.alpha_mode = "CHANNEL_PACKED"                      # alpha never changes the colour
-    im.pixels.foreach_set(decoded.rgba_float().ravel())
+    pixels = decoded.rgba_float_packed() if raw_alpha else decoded.rgba_float()
+    im.pixels.foreach_set(pixels.ravel())
     im.update()
     im.pack()
     im[SOURCE] = source
+    im["dirge_raw_alpha"] = bool(raw_alpha)
+    return im
+
+
+def atlas_image(frames, source, name):
+    """Pack a list of uint8 RGBA arrays ``[H, W, 4]`` side-by-side into one packed image."""
+    import numpy as np
+    for im in bpy.data.images:
+        if im.get(SOURCE) == source:
+            return im
+    h, w = frames[0].shape[:2]
+    strip = np.concatenate(frames, axis=1)
+    im = bpy.data.images.new(name, w * len(frames), h, alpha=True)
+    im.alpha_mode = "CHANNEL_PACKED"
+    rgba = strip[::-1].astype(np.float32)
+    rgba[..., :3] /= 255.0
+    rgba[..., 3] = np.minimum(rgba[..., 3] / 128.0, 1.0)
+    im.pixels.foreach_set(rgba.ravel())
+    im.update()
+    im.pack()
+    im[SOURCE] = source
+    im["dirge_atlas_frames"] = len(frames)
     return im
 
 
@@ -86,20 +113,48 @@ def _matcap_group():
 
 
 def build(name, texture, blend="OPAQUE", shading="LIT", second=None, reflection=None,
-          two_sided=True, vertex_colour=True, scroll=False):
+          two_sided=True, vertex_colour=True, scroll=False, alpha_scale=1.0, alpha_ref=None,
+          flipbook=None):
     """Material that multiplies the texture with the vertex colours like the console did.
 
     blend: OPAQUE, ALPHA, ADD or SUBTRACT. shading: LIT (Principled) or UNLIT (emission).
-    second: picture to fade to with the "Crossfade" value. scroll: add a "Scroll" mapping."""
+    second: picture to fade to with the "Crossfade" value. scroll: add a "Scroll" mapping.
+    alpha_scale: multiply texture alpha (e.g. 255/128 for raw PS2 additive alpha > 0x80).
+    alpha_ref: GS alpha-test reference in [0, 2], recorded as custom property metadata.
+    flipbook: optional ``(atlas_image, frame_count)`` for ``texanm.tad`` UV frame switching."""
     material = bpy.data.materials.new(name)
     if material.node_tree is None:
         material.use_nodes = True
     material.use_backface_culling = not two_sided
     material.surface_render_method = "BLENDED" if blend in ("ADD", "SUBTRACT") else "DITHERED"
+    material["dirge_blend"] = blend
+    if alpha_scale != 1.0:
+        material["dirge_alpha_scale"] = float(alpha_scale)
+    if alpha_ref is not None:
+        material["dirge_alpha_ref"] = float(alpha_ref)
     t = _Tree(material)
 
     vector = None
-    if scroll:
+    if flipbook is not None:
+        atlas_im, frame_count = flipbook
+        texture = atlas_im
+        coordinates = t.add("ShaderNodeUVMap", -1560, 0, uv_map="UVMap")
+        sep = t.add("ShaderNodeSeparateXYZ", -1380, 0)
+        t.link(coordinates.outputs[0], sep.inputs[0])
+        # Wrap U into [0, 1] and select tile k = TadFrame in horizontal strip of frame_count tiles
+        wrap_u = t.add("ShaderNodeMath", -1220, 80, operation="WRAP")
+        wrap_u.inputs[1].default_value = 0.0
+        wrap_u.inputs[2].default_value = 1.0
+        t.link(sep.outputs["X"], wrap_u.inputs[0])
+        frame_val = t.add("ShaderNodeValue", -1380, 200, name="TadFrame", label="TadFrame")
+        frame_val.outputs[0].default_value = 0.0
+        tile_u = t.math("ADD", wrap_u.outputs[0], frame_val.outputs[0], -1080, 120)
+        scaled_u = t.math("MULTIPLY", tile_u, 1.0 / max(1, frame_count), -980, 120)
+        comb = t.add("ShaderNodeCombineXYZ", -900, 40)
+        t.link(scaled_u, comb.inputs["X"])
+        t.link(sep.outputs["Y"], comb.inputs["Y"])
+        vector = comb.outputs[0]
+    elif scroll:
         coordinates = t.add("ShaderNodeUVMap", -1300, 0, uv_map="UVMap")
         mapping = t.add("ShaderNodeMapping", -1120, 0, name="Scroll", label="Scroll")
         t.link(coordinates.outputs[0], mapping.inputs["Vector"])
@@ -124,10 +179,12 @@ def build(name, texture, blend="OPAQUE", shading="LIT", second=None, reflection=
             keep = t.math("SUBTRACT", 1.0, fade.outputs[0], -620, -140)
             alpha = t.math("ADD", t.math("MULTIPLY", alpha, keep, -460, -140),
                            t.math("MULTIPLY", other.outputs["Alpha"], fade.outputs[0], -460, -320), -300, -200)
+        if alpha_scale != 1.0:
+            alpha = t.math("MULTIPLY", alpha, float(alpha_scale), -380, -200, clamp=(blend != "ADD"))
     if vertex_colour:
         attribute = t.add("ShaderNodeVertexColor", -620, -480, layer_name="Color")
         colour, _n = t.mix("MULTIPLY", 1.0, colour, attribute.outputs["Color"], -300, 60)
-        alpha = t.math("MULTIPLY", alpha, attribute.outputs["Alpha"], -120, -200, clamp=True)
+        alpha = t.math("MULTIPLY", alpha, attribute.outputs["Alpha"], -120, -200, clamp=(blend != "ADD"))
     if reflection is not None:
         group = t.add("ShaderNodeGroup", -1120, 420, node_tree=_matcap_group())
         shine = sample(reflection, -900, 480, group.outputs[0])

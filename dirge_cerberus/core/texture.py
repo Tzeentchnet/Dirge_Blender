@@ -37,6 +37,23 @@ class Image:
         out[..., 3] = np.minimum(out[..., 3] / 128.0, 1.0)
         return out
 
+    def rgba_float_raw(self):
+        """float32 RGBA keeping PS2 alpha > 0x80 as values in [0, 255/128] (bottom row first)."""
+        out = self.rgba[::-1].astype(np.float32)
+        out[..., :3] /= 255.0
+        out[..., 3] /= 128.0
+        return out
+
+    def rgba_float_packed(self):
+        """float32 RGBA with alpha stored verbatim as byte/255 (bottom row first).
+
+        Pair with a shader multiply by ``255/128`` to reproduce PS2 additive alpha > 1.0
+        inside standard 8-bit packed PNGs without clamping."""
+        out = self.rgba[::-1].astype(np.float32)
+        out[..., :3] /= 255.0
+        out[..., 3] /= 255.0
+        return out
+
 
 class _Block:
     __slots__ = ("psm", "width", "height", "swizzled", "data", "size")
@@ -74,20 +91,39 @@ class Raster:
         self.parent = struct.unpack_from("<b", buf, top + 0x0F)[0]
         off = top + 0x30
         self.palette = self.image = None
+        self.images = []
         if has_palette:
             self.palette = _Block(buf, off)
             # The header names the image, because a palette can be cut short.
             off = top + struct.unpack_from("<I", buf, top + 0x18)[0] - 0x10
         if self.levels:
             self.image = _Block(buf, off)
+            self.images.append(self.image)
+            # Additional mip levels follow sequentially (room mipmaps also carry descriptor offsets).
+            cursor = self.image.data + self.image.size
+            for _ in range(max(0, self.levels - 1)):
+                if cursor + 0x40 > len(buf):
+                    break
+                try:
+                    mip = _Block(buf, cursor)
+                except TextureError:
+                    break
+                self.images.append(mip)
+                cursor = mip.data + mip.size
 
     @property
     def is_environment(self):
         return self.kind > 0xF
 
-    def decode(self, palette=None):
-        """Image of level 0, coloured with ``palette`` (another raster's block) or its own."""
-        b, buf = self.image, self.buf
+    def mip_levels(self):
+        """Number of readable image blocks (base image + mip levels)."""
+        return len(self.images)
+
+    def decode(self, palette=None, level=0):
+        """Image of ``level`` (0 = base), coloured with ``palette`` (another raster's block) or its own."""
+        if not 0 <= level < len(self.images):
+            raise TextureError("%s has no mip level %d" % (self.name, level))
+        b, buf = self.images[level], self.buf
         if b is None:
             raise TextureError("%s holds a palette only" % self.name)
         raw = buf[b.data:b.data + b.size]
@@ -189,6 +225,19 @@ class MaterialTable:
         if first is None or number < 1 or first + number - 1 >= len(self.slots):
             return None
         return first + number - 1
+
+    def entry_index(self, slot):
+        """Container chunk index of the raster occupying ``slot``, or None."""
+        if not 0 <= slot < len(self.slots) or self.slots[slot] is None:
+            return None
+        return self.slots[slot].index
+
+    def slot_of_entry(self, entry_index):
+        """First material slot referencing container chunk ``entry_index``, or None."""
+        for i, r in enumerate(self.slots):
+            if r is not None and r.index == entry_index:
+                return i
+        return None
 
 
 # -- TIM2 family --------------------------------------------------------------

@@ -3,11 +3,12 @@
 import struct
 
 from . import names
-from .core import container, level, motion, skeleton, smd, texture
+from .core import collision, container, level, motion, skeleton, smd, stage, texture
 
 MODEL, TEXTURES = 0x01, 0x02
 MOTIONS = (0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11)     # 0x00 repeats 0x0A
-LEVEL_MODEL, LEVEL_ANIMATION, LEVEL_TEXTURE = 0x12, 0x10, 0xFF
+LEVEL_MODEL, LEVEL_ANIMATION, LEVEL_COLLISION, LEVEL_TEXTURE = 0x12, 0x10, 0x11, 0xFF
+LEVEL_STAGE = 0x01
 
 
 class Character:
@@ -174,6 +175,28 @@ class Catalog:
             return texture.level_texture(self.archive.read(code))
         except texture.TextureError:
             return None
+
+    def has_collision(self, zone, chunk):
+        code = 6 << 24 | zone << 16 | chunk << 8 | LEVEL_COLLISION
+        return code in self.archive
+
+    def collision(self, zone, chunk):
+        """(CollisionData | None, [EibBox]) of one part of a zone."""
+        code = 6 << 24 | zone << 16 | chunk << 8 | LEVEL_COLLISION
+        if code not in self.archive:
+            return None, []
+        return collision.load(self.archive.read(code))
+
+    def has_stage(self, zone):
+        code = 6 << 24 | zone << 16 | LEVEL_STAGE
+        return code in self.archive
+
+    def stage(self, zone):
+        """Parsed Stage (06ZZ0001) of a zone, or None when missing."""
+        code = 6 << 24 | zone << 16 | LEVEL_STAGE
+        if code not in self.archive:
+            return None
+        return stage.load(self.archive.read(code))
 
 
 def rig(buf):

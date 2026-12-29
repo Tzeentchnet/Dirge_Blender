@@ -126,6 +126,7 @@ reliable. A chunk ends where the next one begins.
 ## 4. Textures (`rst`)
 
 **Checked**: all 6,771 chunks decode.
+*(Updated with DirgePC findings: multi-level mipmap headers and raw PS2 additive alpha `> 0x80`.)*
 
 The payload starts with a 16-byte long name, followed by the header `T`. (A few files leave out the name;
 in the usual case the signature is at `P + 0x14`.)
@@ -154,7 +155,8 @@ A block is 0x40 bytes followed by its data:
   both readings for all pictures: 2,681 of 2,689 flagged 4-bit pictures and 1,952 of 1,956 flagged 8-bit ones are swizzled; of the wide
   unflagged 4-bit pictures, none is. The few exceptions are nearly flat pictures.
 - **Palettes** with 256 colours are stored in the GS order: within every 32 entries, entries 8–15 and 16–23 trade places.
-- **Alpha** runs from 0 to 0x80 = opaque. Values above 0x80 occur and make additive surfaces brighter than their colour.
+- **Alpha** runs from 0 to 0x80 = opaque. Values above 0x80 occur (up to 0xFF, `As ≈ 1.99`) and make additive surfaces brighter than their colour. The importer stores raw PS2 alpha bytes for `ADD` level materials and multiplies by `255 / 128` in the shader without clamping. `TEXA` for CT24/CT16/16-bit-CLUT textures is `0x8000000080` (`0x80`, not `0xFF`).
+- **Mipmaps**: `self.levels > 1` stores additional `0x40`-byte image descriptor blocks after the base image (room mip offsets are relative to `descriptor - 0x90`). `Raster.decode(level=k)` decodes individual mip levels.
 - The image position at T+0x18 matters for one file, zone 151's texture 0x2C, whose palette is cut to 192 colours.
 
 ### Texture slots of a character
@@ -184,10 +186,11 @@ movement over the ground and bone 2 is the hip.
 
 ## 6. Attachment points (`mkd`)
 
-**Checked** for layout; the meaning of markers 15 and 16 is **from notes**.
+**Checked** for layout; the meaning of markers 15 and 16 is **from notes**; footfall fields from DirgePC (`FUN_005ae828`).
 
 `mk2\0` or `mkd\0`, u16 count at +4 (always 64), u32 table offset at +8. Each entry is 16 bytes: position f32[3] in the space of the
-bone, s32 bone (−1 = unused). Markers 15 and 16 hold the weapons.
+bone, s32 bone (−1 = unused). Markers 15 and 16 hold the weapons. On `mk2\0` files with `table >= 0x2C`, `+0x20` (`s32`) stores the extra
+leg count and `+0x24/+0x28` (`f32[2]`) store the footfall Y thresholds (default `-3.0`; Vincent uses `-2.2`, markers 7 and 8).
 
 ## 7. Character meshes (`smd`)
 
@@ -278,14 +281,23 @@ that have to be skipped.
 - 99.3% of the triangles have normals on their clockwise side. Of the other 3,127, 2,857 fit their neighbours as they are and only 20 would
   fit better if turned round. So the winding decides, not the normals.
 
-### Cloth
+### Cloth & Draw Order
 
 Vincent's cape and Galian Beast's fur (`p000`, `p001`, `p012`, `p200`, `p201`) are simulated by the game. Their
 vertices are in the skin records at +0x18: s16 bone, u8 count, padding to 8 bytes, then per
 vertex 16 bytes {s16[3] position, s16 vertex, s8[3] normal, padding, f32 weight}, scaled by `P+0x2C` / 4096.
 
-The bones of the cape are animated by the clips too. The simulation only runs for a moment after a clip starts or the character
-turns, then settles on the skinned pose (**from notes**). The importer uses the skinned pose.
+Cloth group blocks are referenced by `u32[]` at `P+0x24` (`s16` count at `P+0x10`): `f32` gravity (`+0x00`, `0.2`),
+blend (`+0x04`, `0.1`), damping (`+0x08`, `0.1`), `s16` constraint count (`+0x12`), `s16` vertex count (`+0x14`),
+8-byte constraints at `+0x20` `{u8 a, u8 b, pad[2], f32 rest}`, followed by `u16` vertex indices (bit 15 = pinned).
+`FUN_005b0d30` runs 4 stretch-only Gauss-Seidel passes (gain `0.8`), then pulls vertices toward the skinned pose by
+`max(k, blend)` where `k = (1 - remaining / total)^2`. The settle window is armed when `mod` header byte `+0x19 == 2`
+(`total = 2 * u16(+0x1a)` ticks) or on turns past ~7°. The importer creates a `dirge_cloth_pin` vertex group, stores
+cloth parameters, and offers an optional **Bake Cloth Simulation** shape-key baker (`core/cloth.py`).
+
+Draw order (`FUN_005b2ef8` / `FUN_005b2550`): parts draw last-to-first; deferred groups (`group_flags & 1`) go into
+32 LIFO buckets `(group_flags & 0x3e) >> 1` drawn after all opaque groups. Descriptor flag `0x02` uses
+`TEST ATE GEQUAL AREF 100 AFAIL RGB_ONLY` (`0x5364d`), `ALPHA 0x44`.
 
 ## 8. Animations (`mod`)
 
@@ -300,6 +312,8 @@ the last frame. The others hold their last key.
 | 0x0C | u32 | Number of frames |
 | 0x10 | u32 | Number of segments = frames / 255, rounded up |
 | 0x14 | u32 | Table of offsets to the segments |
+| 0x19 | u8 | Cloth settle flag: `2` arms cloth window, `0` clears it (`FUN_005a95f0`) |
+| 0x1A | u16 | Cloth settle duration (runtime ticks = `2 * value`) |
 
 A segment covers 255 frames. For each bone in turn it holds three tracks: translation, scale and rotation. A track is a u16 key count
 followed by the keys, whose time is relative to the segment.
@@ -346,9 +360,10 @@ stored with them to within one unit, and every texture they name is on the disc.
 | 0x0E | u16 | Number of meshes |
 | 0x10 | u32 | Texture table: u32 each, the `NN` of the zone's file `FF NN` |
 | 0x14 | u32 | Mesh table |
+| 0x18 | u32 | Occluder quad list (`+0` count, `+0x10` entries of `0xe0` B; first 4 `vec4` = world-space corners) |
 | 0x1C | u32 | Node table |
 | 0x20 | u32 | Root of the box tree |
-| 0x24 | | 32 environments of 0xC4 bytes: fog and light (**from notes**, not imported) |
+| 0x24 | | 32 environments of `0xC4` bytes (read when version `> 3`, `FUN_0026afe8`): `+0x04` light col A, `+0x08` light col B (ambient), `+0x0c` light dir 1 (negated), `+0x1c/+0x20` clip near/far (`×10`), `+0x24` fog col, `+0x28/+0x2c` fog near/far (`×10`), `+0x30` fog floor (`0..255`), `+0x84` light dir 2, `+0x90` i90 |
 
 ### Two kinds of geometry
 
@@ -379,7 +394,10 @@ at +0xC8. The mesh's u32 at +8 points to the list of draw objects.
 | +0xAB | u8 | Second texture slot |
 | +0xB0 | | Packets |
 
-Blend modes: 0 normal transparency, 1 additive, 2 subtractive.
+Blend modes: 0 normal transparency (`ALPHA 0x44`, `TEST 0x5300b | (aref << 4)`), 1 additive (`ALPHA 0x48`, `TEST 0x51001`),
+2 subtractive (`ALPHA 0x42`). Sort bucket `+0x97`: runtime maps `0` to `0x17`, draining `0..0x17` then `0x18..0x1f`.
+Non-planar quads are culled by VU1 program A using `IAND` on both triangles' crosses (dropped only if both face away,
+except in the clipper).
 
 A packet starts with the word `0x01000404` and ends with `MSCNT`. If another packet follows directly, it belongs to the same object.
 
@@ -459,13 +477,33 @@ disc says otherwise, compared with the project's state of 19 November 2026:
 | Kalm's sky dome is not in the level files | It is node 0 of part 0, with the sky texture 0x35 and a scrolling animation |
 | Level positions are 16-bit | Large background pieces use 32-bit integers, in 68 of the 452 level parts |
 
-## 13. Open questions
+## 13. Newly decoded formats (from DirgePC)
 
-- Which model a cutscene clip belongs to, other than by its name and bone count.
-- The trailer of `mod` clips from version 0x12, probably sound and effect events.
-- `tad` chunks (texture animation of characters) and level pictures that change like a flip book.
-- The exact reflection formula, and the `cid`, `eib` and effect files.
-- Character names: they are in encrypted text files. The names in the add-on were given by looking at the models.
+Implemented in `dirge_cerberus/core/`:
+
+- **Character texture animations (`texanm.tad`, `core/tad.py`)**: payload `+8` count, `+0xc` offset table; per entry:
+  `+0` src/`+1` dst texture entry index, `+4` dst `(x, y)`, `+8` `(w, h)`, `+0xc` frames, `+0xe` key count, `+0x10` name
+  (`@` prefix = autoplay), `+0x18/+0x1a` random wait range, `+0x20` keys `{s16 sx, sy, end_frame, pad}`. GS local→local
+  index copy uses the target entry's CLUT. Imported as packed horizontal flipbook atlases with stepped `CONSTANT` actions.
+- **Collision (`cid`) and streaming boxes (`eib`) (`06ZZCC11`, `core/collision.py`)**: CID v2 inline quad-soup and v9–v19
+  four sub-trees (`+0x38` walk mesh + primitives, `+0x58` raycast/vis, `+0x78` prop primitives, `+0x98` nearest/light-2).
+  Tag-0 faces carry walk-mesh flags (`+0x04`), footstep material (`+0x06`), and 4 edge neighbour pointers (`+0x10`).
+  Tag-1 nodes store oriented sphere/box/cylinder primitives. Tag-2 VIF packets carry `[Ntri, nquad, mask, surf_index, 0, QWC]`
+  and `V3-16` (`STROW`/`STMOD 2`) or `V3-32` vertices (`/16`). `surf_index` indexes the 16-byte visibility bitmask table at
+  `+0x20/+0x24`. `eib` stores `0x70`-byte area-streaming trigger volumes (4×4 matrix + `+0x50/+0x51` chunk pair).
+- **Stage files (`06ZZ0001`, `bzd*`, `core/stage.py`)**: section table at `+0x24` (`{off, count, stride}`). Parses section 0
+  (param sets, `0x20c`), 1 (actor placements, `0x74`, matrix `FUN_0055a168`), 8 (triggers/ladders, `0xc0`), 9 (paths, `0x20`),
+  14 (gimmick types, `0x48`), 15 (gimmick instances, `0x90`), 22 (placed sounds, `0xc0`, `+0xaa == 7`), 24 (enemy weapons, `0x104`).
+- **Audio note**: upstream `DirgePC` verified `.at3` BGM files are XOR-scrambled plain ATRAC3 at 48 kHz (not ATRAC3plus),
+  with descramble keys read from the game ELF.
+
+## 14. Open questions
+
+- Exact SMD reflection/env-map UV projection formula (slot selection `obj+0x451 + desc[2] - 1` is known, gated by `DAT_004fcb00` bit 4).
+- `mod` v0x12+ / v0x13 clip trailer event payload layout (`FUN_005aed98` / `FUN_005ae738`; `z128` clips are `v0x10`).
+- Which model a cutscene clip belongs to without parsing encrypted `ev####` bytecode (`load_l`/`loadmotion_l`/`setmotion`).
+- Character names: encrypted in disc text-bins/scripts. The names in the add-on were given by looking at the models.
+- `cid` sub-tree 3 (tag-3 nodes), full surface-mask bit meanings, BMD `+0xa9` second-pass draws, and `eib` type-1 boxes.
 
 ## Sources
 

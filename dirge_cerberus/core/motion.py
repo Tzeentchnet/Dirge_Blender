@@ -75,6 +75,10 @@ class Clip:
             raise MotionError("%s: not a motion clip" % chunk.name)
         self.name = chunk.name
         self.version, self.bones, self.frames, segments, table = struct.unpack_from("<5I", buf, base + 4)
+        # FUN_005a95f0: byte +0x19 == 2 arms cloth settle window of 2 * u16(+0x1a) ticks; 0 clears it.
+        self.cloth_flag = buf[base + 0x19] if base + 0x1C <= chunk.end else 0
+        raw_window = struct.unpack_from("<H", buf, base + 0x1A)[0] if base + 0x1C <= chunk.end else 0
+        self.cloth_window = 2 * raw_window if self.cloth_flag == 2 else 0
         parts = [([], [], []) for _ in range(self.bones)]
         try:
             for number, off in enumerate(struct.unpack_from("<%dI" % segments, buf, base + table)):

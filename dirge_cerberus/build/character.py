@@ -5,8 +5,9 @@ import numpy as np
 from mathutils import Matrix
 
 from ..catalog import rig
-from ..core import smd, texture
-from ..core.skeleton import quat_matrix
+from ..core import cloth as core_cloth
+from ..core import smd, tad, texture
+from ..core.skeleton import marker_info, quat_matrix
 from . import common, materials
 
 CHARACTER, AXIS, SCALE = "dirge_character", "dirge_bone_axis", "dirge_scale"
@@ -177,10 +178,76 @@ def _part_sides(positions, faces):
     return np.concatenate([moved, positions[both] - shift[both]]), np.where(lower, copy[faces], faces), both
 
 
-def build_mesh(collection, armature, name, parts, table, source, options):
+def _attach_tad_action(material, anim, name):
+    """Attach a stepped CONSTANT flipbook action driving ``nodes["TadFrame"]``."""
+    if not anim.keys:
+        return
+    tree = material.node_tree
+    action, slot, bag = common.new_action(name, "NODETREE", "TadFrame")
+    path = 'nodes["TadFrame"].outputs[0].default_value'
+    curve = bag.fcurves.new(path, index=0, group_name="TadFrame")
+    keys = curve.keyframe_points
+    frames = [1.0]
+    values = [0.0]
+    prev_end = 0
+    for i, k in enumerate(anim.keys):
+        if i > 0:
+            frames.append(1.0 + float(prev_end))
+            values.append(float(i))
+        prev_end = k.end_frame
+    if anim.frames > prev_end:
+        frames.append(1.0 + float(anim.frames))
+        values.append(0.0)
+    keys.add(len(frames))
+    co = np.empty(2 * len(frames), np.float32)
+    co[0::2], co[1::2] = frames, values
+    keys.foreach_set("co", co)
+    const_val = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items["CONSTANT"].value
+    keys.foreach_set("interpolation", np.full(len(frames), const_val, np.int32))
+    curve.modifiers.new("CYCLES")
+    curve.update()
+    action.use_fake_user = True
+    data = tree.animation_data or tree.animation_data_create()
+    if anim.autoplay and data.action is None:
+        common.assign_action(tree, action, slot)
+    else:
+        track = data.nla_tracks.new()
+        track.name = name
+        strip = track.strips.new(name, 1, action)
+        strip.action_slot = slot
+        track.mute = not anim.autoplay
+
+
+def _build_tad_flipbook(name, slot, table, tex_buf, tad_anims, source):
+    """Build ``(atlas_image, frame_count, anim)`` if ``tad_anims`` targets ``slot``."""
+    if not tex_buf or not tad_anims or table is None:
+        return None
+    entry_idx = table.entry_index(slot)
+    if entry_idx is None:
+        return None
+    matches = [a for a in tad_anims if a.dst_entry == entry_idx and a.keys]
+    if not matches:
+        return None
+    anim = next((a for a in matches if a.autoplay), matches[0])
+    dst_im = table.image(slot)
+    src_im = tad.decode_source_for_target(tex_buf, anim.src_entry, anim.dst_entry)
+    if dst_im is None or src_im is None:
+        return None
+    frames = tad.compose_frames(anim, dst_im.rgba, src_im.rgba)
+    if not frames:
+        return None
+    atlas = materials.atlas_image(
+        frames, "%s/tad/%d/%s" % (source, slot, anim.name), "%s_tad_%s" % (name, anim.name))
+    return atlas, len(frames), anim
+
+
+def build_mesh(collection, armature, name, parts, table, source, options, tex_buf=b"", tad_anims=()):
     """One mesh object made of decoded ``smd`` parts."""
     positions, normals, faces, uv, colour, index, loops = [], [], [], [], [], [], []
     weights, slots, made, used = [], [], {}, 0
+    pin_verts = []
+    cloth_ids = []
+    cloth_meta = []
     for part in parts:
         if not part.draws:
             continue
@@ -188,12 +255,24 @@ def build_mesh(collection, armature, name, parts, table, source, options):
         normals.append(part.normals)
         v, b, w = part.influences
         weights.append((v + used, b, w))
-        for d in part.draws:
+        part_cids = np.full(len(part.positions), -1, np.int32)
+        if options.get("cloth_data", True) and part.cloth_groups:
+            for mesh_v, cloth_v in part.cloth_vertex_map.items():
+                if 0 <= mesh_v < len(part_cids):
+                    part_cids[mesh_v] = int(cloth_v)
+            for cg in part.cloth_groups:
+                cloth_meta.append(cg.to_dict())
+                pinned_set = set(int(cv) for cv, p in zip(cg.verts, cg.pinned) if p)
+                for mesh_v, cloth_v in part.cloth_vertex_map.items():
+                    if cloth_v in pinned_set:
+                        pin_verts.append(used + mesh_v)
+        cloth_ids.append(part_cids)
+        for d in sorted(part.draws, key=lambda x: x.draw_order):
             tri = d.indices[:, [0, 2, 1]]                  # the front is clockwise in the game
             key = (d.slot, d.environment if d.is_reflection else -1, d.alpha_test)
             if key not in made:
                 made[key] = len(slots)
-                slots.append(_material(name, key, table, source, options))
+                slots.append(_material(name, key, table, source, options, tex_buf, tad_anims))
             faces.append(tri + used)
             loops.append(part.normals[tri].reshape(-1, 3))
             uv.append(d.uv[:, [0, 2, 1]].reshape(-1, 2))
@@ -203,9 +282,11 @@ def build_mesh(collection, armature, name, parts, table, source, options):
     if not faces:
         return None
     positions, faces = np.concatenate(positions), np.concatenate(faces)
+    cloth_vid = np.concatenate(cloth_ids)
     v, b, w = (np.concatenate([x[k] for x in weights]) for k in range(3))
     keep = np.flatnonzero(w > 1e-4)
     v, b, w = v[keep], b[keep], w[keep]
+    pin_arr = np.array(sorted(set(pin_verts)), int) if pin_verts else np.zeros(0, int)
 
     if options["merge_seams"]:
         # Points that coincide and move alike are one: compare a hash of their weights.
@@ -217,6 +298,11 @@ def build_mesh(collection, armature, name, parts, table, source, options):
         first[to[::-1]] = np.arange(len(positions))[::-1]
         mine = first[to[v]] == v
         v, b, w, positions = to[v[mine]], b[mine], w[mine], merged
+        new_cvid = np.full(len(merged), -1, np.int32)
+        new_cvid[to] = np.maximum(new_cvid[to], cloth_vid)
+        cloth_vid = new_cvid
+        if len(pin_arr):
+            pin_arr = np.unique(to[pin_arr])
     good = (faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])
     corner = np.repeat(good, 3)
     count = len(positions)
@@ -232,12 +318,21 @@ def build_mesh(collection, armature, name, parts, table, source, options):
         pick = np.concatenate([np.arange(x, y) for x, y in zip(lo, hi)] or [np.zeros(0, int)])
         v = np.concatenate([v, np.repeat(np.arange(len(extra)) + count, hi - lo)])
         b, w = np.concatenate([b, b[pick]]), np.concatenate([w, w[pick]])
+        cloth_vid = np.concatenate([cloth_vid, cloth_vid[extra]])
+        if len(pin_arr):
+            pin_set = set(pin_arr.tolist())
+            added_pins = [count + i for i, src in enumerate(extra) if int(src) in pin_set]
+            if added_pins:
+                pin_arr = np.concatenate([pin_arr, np.array(added_pins, int)])
     mesh = common.new_mesh(
         name, common.points(positions, options["scale"]), blocks,
         np.concatenate(uv)[corner], np.concatenate(colour)[corner],
         np.concatenate(index)[good], common.points(np.concatenate(loops)[corner]))
     for m in slots:
         mesh.materials.append(m)
+    if (cloth_vid >= 0).any():
+        cvid_attr = mesh.attributes.new("dirge_cloth_vid", "INT", "POINT")
+        cvid_attr.data.foreach_set("value", cloth_vid)
     ob = bpy.data.objects.new(name, mesh)
     collection.objects.link(ob)
 
@@ -248,13 +343,21 @@ def build_mesh(collection, armature, name, parts, table, source, options):
         cut = np.flatnonzero(np.diff(b[order]) | np.diff(levels[order])) + 1
         for block in np.split(order, cut):
             groups[b[block[0]]].add(v[block].tolist(), float(levels[block[0]]) / 1000.0, "ADD")
+    if len(pin_arr):
+        pin_group = ob.vertex_groups.new(name="dirge_cloth_pin")
+        pin_group.add(pin_arr.tolist(), 1.0, "REPLACE")
+    if cloth_meta:
+        ob["dirge_cloth_groups"] = len(cloth_meta)
+        ob["dirge_cloth_gravity"] = cloth_meta[0]["gravity"]
+        ob["dirge_cloth_blend"] = cloth_meta[0]["blend"]
+        ob["dirge_cloth_damping"] = cloth_meta[0]["damping"]
     ob.parent = armature
     modifier = ob.modifiers.new("Armature", "ARMATURE")
     modifier.object = armature
     return ob
 
 
-def _material(name, key, table, source, options):
+def _material(name, key, table, source, options, tex_buf=b"", tad_anims=()):
     slot, environment, alpha = key
 
     def picture(number):
@@ -263,7 +366,10 @@ def _material(name, key, table, source, options):
             return None
         return materials.image(decoded, "%s/%d" % (source, number), "%s_%s" % (name, decoded.name))
 
-    base = picture(slot)
+    flip = None
+    if options.get("tex_anims", True) and slot >= 0:
+        flip = _build_tad_flipbook(name, slot, table, tex_buf, tad_anims, source)
+    base = None if flip is not None else picture(slot)
     shine = None
     if environment >= 0 and options["reflections"] and table is not None:
         shine = picture(table.environment_slot(environment if environment not in (0, 255) else 1))
@@ -272,21 +378,35 @@ def _material(name, key, table, source, options):
         label += "_alpha"
     if environment >= 0:
         label += "_env"
+    if flip is not None:
+        atlas, nframes, anim = flip
+        mat = materials.build(label, base, "ALPHA" if alpha else "OPAQUE", options["shading"],
+                              reflection=shine, two_sided=False,
+                              alpha_ref=smd.GS_AREF / 128.0 if alpha else None,
+                              flipbook=(atlas, nframes))
+        mat["dirge_tad_name"] = anim.name
+        mat["dirge_tad_autoplay"] = anim.autoplay
+        mat["dirge_tad_wait"] = "%d,%d" % (anim.wait_min, anim.wait_max)
+        _attach_tad_action(mat, anim, "%s_%s" % (label, anim.name))
+        return mat
     return materials.build(label, base, "ALPHA" if alpha else "OPAQUE", options["shading"],
-                           reflection=shine, two_sided=False)
+                           reflection=shine, two_sided=False,
+                           alpha_ref=smd.GS_AREF / 128.0 if alpha else None)
 
 
 DEFAULTS = {"scale": 0.1, "variant": 0, "shading": "LIT", "join_parts": True, "merge_seams": True,
-            "reflections": True, "markers": False}
+            "reflections": True, "markers": False, "tex_anims": True, "cloth_data": True}
 
 
 def build(context, catalog, character, options=None):
     """Import a character. Returns (armature, [mesh objects])."""
     options = {**DEFAULTS, **(options or {})}
     buf = catalog.model(character)
+    tex_buf = catalog.textures(character)
+    tad_anims = tad.load(buf) if options.get("tex_anims", True) else []
     skeleton, markers, detail = rig(buf)
     variant = options["variant"] if options["variant"] in detail else (detail[0] if detail else 0)
-    table = texture.MaterialTable(catalog.textures(character), variant)
+    table = texture.MaterialTable(tex_buf, variant)
     parts = smd.load(buf, skeleton, variant)
 
     collection = common.collection(character.title, context.scene.collection)
@@ -300,9 +420,15 @@ def build(context, catalog, character, options=None):
         for p in parts:                                    # chunk names repeat; number them
             same = sum(1 for n, _q in groups if n.startswith(p.name))
             groups.append((p.name + ("_%d" % same if same else ""), [p]))
-    meshes = [build_mesh(collection, armature, n, p, table, source, options) for n, p in groups]
+    meshes = [build_mesh(collection, armature, n, p, table, source, options, tex_buf, tad_anims)
+              for n, p in groups]
     if options["markers"]:
         build_markers(collection, armature, markers, options["scale"])
+        info = marker_info(buf)
+        if info.is_mk2:
+            armature["dirge_extra_legs"] = info.extra_legs
+            armature["dirge_foot_threshold_0"] = float(info.foot_thresholds[0])
+            armature["dirge_foot_threshold_1"] = float(info.foot_thresholds[1])
     return armature, [m for m in meshes if m is not None]
 
 
@@ -383,4 +509,67 @@ def build_action(armature, skeleton, clip, name, start=1, root_motion=True):
     action.use_frame_range = True
     action.frame_start, action.frame_end = start, start + max(clip.frames - 1, 1)
     action.use_fake_user = True
+    if clip.cloth_flag == 2:
+        action["dirge_cloth_window"] = clip.cloth_window
     return action, slot
+
+
+def bake_cloth_action(armature, meshes, parts, skeleton, clip, start=1):
+    """Bake PS2 cloth simulation (``FUN_005b0d30``) deltas as per-frame shape keys.
+
+    Only runs when ``clip`` arms a cloth settle window (``clip.cloth_flag == 2`` and
+    ``clip.cloth_window > 0``). Returns the number of frames baked."""
+    if clip.cloth_flag != 2 or clip.cloth_window <= 0:
+        return 0
+    cloth_parts = [p for p in parts if p.cloth_groups and p.cloth_vertex_map]
+    if not cloth_parts:
+        return 0
+    part = cloth_parts[0]
+    group = part.cloth_groups[0]
+    n_cloth = int(max(int(group.verts.max()), max(part.cloth_vertex_map.values())) + 1)
+    v_inf, b_inf, w_inf = part.influences
+    inv_bind = np.linalg.inv(skeleton.world)
+    rest_hom = np.c_[part.positions, np.ones(len(part.positions))]
+    n_frames = max(1, clip.frames)
+    targets = np.zeros((n_frames, n_cloth, 3), float)
+    for f in range(n_frames):
+        world = skeleton.compose(*clip.pose(f, skeleton)) @ inv_bind
+        moved = np.einsum("nij,nj->ni", world[b_inf], rest_hom[v_inf])[:, :3] * w_inf[:, None]
+        posed = np.zeros((len(part.positions), 3), float)
+        np.add.at(posed, v_inf, moved)
+        for mv, cv in part.cloth_vertex_map.items():
+            targets[f, cv] = posed[mv]
+    sim_pos, _ks = core_cloth.simulate_sequence(group, targets, clip.cloth_flag, clip.cloth_window)
+    deltas = sim_pos - targets
+    scale = float(armature[SCALE])
+    baked_any = False
+    for ob in meshes:
+        attr = ob.data.attributes.get("dirge_cloth_vid")
+        if attr is None:
+            continue
+        vids = np.empty(len(ob.data.vertices), np.int32)
+        attr.data.foreach_get("value", vids)
+        live = np.flatnonzero(vids >= 0)
+        if not len(live):
+            continue
+        if ob.data.shape_keys is None:
+            ob.shape_key_add(name="Basis", from_mix=False)
+        base_co = np.empty(3 * len(ob.data.vertices), np.float32)
+        ob.data.vertices.foreach_get("co", base_co)
+        base_co = base_co.reshape(-1, 3)
+        for f in range(n_frames):
+            frame_delta = deltas[f, vids[live]]
+            if float(np.abs(frame_delta).max()) < 1e-4:
+                continue
+            sk = ob.shape_key_add(name="%s_cloth_%03d" % (clip.name, f), from_mix=False)
+            co = base_co.copy()
+            co[live] += common.points(frame_delta, scale).astype(np.float32)
+            sk.data.foreach_set("co", co.ravel())
+            sk.value = 0.0
+            sk.keyframe_insert("value", frame=start + max(0, f - 1))
+            sk.value = 1.0
+            sk.keyframe_insert("value", frame=start + f)
+            sk.value = 0.0
+            sk.keyframe_insert("value", frame=start + f + 1)
+            baked_any = True
+    return n_frames if baked_any else 0

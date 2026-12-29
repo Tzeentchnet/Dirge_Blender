@@ -14,10 +14,41 @@ PACKET = b"\x04\x04\x00\x01"           # STCYCL CL 4, WL 4: starts every drawing
 OPAQUE, ALPHA, ADD, SUBTRACT = "OPAQUE", "ALPHA", "ADD", "SUBTRACT"
 FLAG_TWO_SIDED, FLAG_BLENDED, FLAG_CROSSFADE = 0x01, 0x02, 0x100
 ALWAYS = 0x80                          # visibility groups from here on are never hidden
+ENV_OFF, ENV_STRIDE, ENV_SLOTS = 0x24, 0xC4, 32
+MIN_ENV_VERSION = 4                    # FUN_0026afe8 skips env table for BMD version <= 3
+FOG_SCALE = 10.0                       # clip/fog near & far are multiplied by 10 into world units
 
 
 class LevelError(Exception):
     pass
+
+
+class Environment:
+    """One BMD lighting and fog slot from header ``+0x24`` (``FUN_0026afe8`` / ``FUN_005ab0b0``)."""
+    __slots__ = ("index", "colour0", "light_col_a", "light_col_b", "light_dir1",
+                 "clip_near", "clip_far", "fog_col", "fog_near", "fog_far",
+                 "fog_floor", "light_dir2", "i90")
+
+    def __init__(self, index, raw_words, raw_floats, light_dir2, i90):
+        def rgb(w):
+            return (w & 0xFF, (w >> 8) & 0xFF, (w >> 16) & 0xFF)
+        self.index = index
+        self.colour0 = rgb(raw_words[0])
+        self.light_col_a = rgb(raw_words[1])
+        self.light_col_b = rgb(raw_words[2])
+        self.light_dir1 = tuple(raw_floats[3:6])
+        self.clip_near = raw_floats[7] * FOG_SCALE
+        self.clip_far = raw_floats[8] * FOG_SCALE
+        self.fog_col = rgb(raw_words[9])
+        self.fog_near = raw_floats[10] * FOG_SCALE
+        self.fog_far = raw_floats[11] * FOG_SCALE
+        self.fog_floor = raw_floats[12]
+        self.light_dir2 = tuple(light_dir2)
+        self.i90 = int(i90)
+
+    @property
+    def fog_enabled(self):
+        return self.fog_far > self.fog_near and self.fog_floor < 255.0
 
 
 class Chain:
@@ -40,6 +71,11 @@ class Chain:
         """True when the chain fades between its two textures (level animation drives it)."""
         return bool(self.flags & FLAG_CROSSFADE)
 
+    @property
+    def sort_bucket(self):
+        """Runtime bucket index from ``FUN_0026ce60`` (bucket 0 maps to 0x17)."""
+        return 0x17 if self.bucket == 0 else self.bucket
+
 
 class Node:
     """A movable piece of a level. ``matrix`` (4x4, column vectors) places its chains."""
@@ -47,7 +83,7 @@ class Node:
 
 
 class Level:
-    __slots__ = ("version", "textures", "static", "nodes", "problems")
+    __slots__ = ("version", "textures", "static", "nodes", "environments", "occluders", "problems")
 
 
 def _chain(buf, base, offset, problems):
@@ -172,8 +208,28 @@ def load(buf):
     level = Level()
     level.problems = []
     level.version, node_count, _unused, texture_count, mesh_count = struct.unpack_from("<I4H", buf, base + 4)
-    textures, meshes, _occluders, nodes, root = struct.unpack_from("<5I", buf, base + 0x10)
+    textures, meshes, occluders_off, nodes, root = struct.unpack_from("<5I", buf, base + 0x10)
     level.textures = [e & 0xFF for e in struct.unpack_from("<%dI" % texture_count, buf, base + textures)]
+    level.environments = []
+    if level.version >= MIN_ENV_VERSION:
+        for i in range(ENV_SLOTS):
+            eo = base + ENV_OFF + i * ENV_STRIDE
+            if eo + ENV_STRIDE > chunk.end:
+                break
+            words = struct.unpack_from("<13I", buf, eo)
+            floats = struct.unpack_from("<13f", buf, eo)
+            dir2 = struct.unpack_from("<3f", buf, eo + 0x84)
+            i90 = struct.unpack_from("<i", buf, eo + 0x90)[0]
+            level.environments.append(Environment(i, words, floats, dir2, i90))
+    level.occluders = []
+    if occluders_off and base + occluders_off + 0x10 <= chunk.end:
+        oc_base = base + occluders_off
+        oc_count = struct.unpack_from("<I", buf, oc_base)[0]
+        if oc_base + 0x10 + 0xE0 * oc_count <= chunk.end:
+            for i in range(oc_count):
+                eo = oc_base + 0x10 + 0xE0 * i
+                quad = [struct.unpack_from("<3f", buf, eo + 16 * j) for j in range(4)]
+                level.occluders.append(quad)
     level.static = []
     for off in _tree(buf, base, root, level.problems) if len(buf) > base + root else []:
         c = _chain(buf, base, off, level.problems)

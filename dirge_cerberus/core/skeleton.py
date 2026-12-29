@@ -94,21 +94,45 @@ def load(buf):
     return None
 
 
+class MarkerInfo:
+    """Extended ``mk2`` marker header metadata used for footfall detection (``FUN_005ae828``)."""
+    __slots__ = ("points", "extra_legs", "foot_thresholds", "is_mk2")
+
+    def __init__(self, points, extra_legs=0, foot_thresholds=(-3.0, -3.0), is_mk2=False):
+        self.points = points                  # [(index, bone, (x, y, z))]
+        self.extra_legs = int(extra_legs)     # +0x20: >0 also tests markers 4 and 5
+        self.foot_thresholds = foot_thresholds  # +0x24/+0x28: Y threshold in game space
+        self.is_mk2 = bool(is_mk2)
+
+
+def marker_info(buf):
+    """Return :class:`MarkerInfo` for a model container's ``mkd`` / ``mk2`` chunk."""
+    for c in container.parse(buf):
+        if c.ext != "mkd" or buf[c.payload:c.payload + 4] not in (b"mk2\0", b"mkd\0"):
+            continue
+        p = c.payload
+        is_mk2 = buf[p:p + 3] == b"mk2"
+        count, table = struct.unpack_from("<H2xI", buf, p + 4)
+        extra_legs = 0
+        thresholds = (-3.0, -3.0)
+        if is_mk2 and p + 0x2C <= c.end and table >= 0x2C:
+            extra_legs = struct.unpack_from("<i", buf, p + 0x20)[0]
+            t0, t1 = struct.unpack_from("<2f", buf, p + 0x24)
+            thresholds = (t0 if t0 != 0.0 else -3.0, t1 if t1 != 0.0 else -3.0)
+        out = []
+        for i in range(count):
+            at = p + table + 16 * i
+            if at + 16 > c.end:
+                break
+            x, y, z, bone = struct.unpack_from("<3fi", buf, at)
+            out.append((i, bone, (x, y, z)))
+        return MarkerInfo(out, extra_legs, thresholds, is_mk2)
+    return MarkerInfo([])
+
+
 def markers(buf):
     """[(index, bone, (x, y, z))]: attachment points (hands, muzzle, effects...).
 
     The position is in the space of the bone; bone -1 means model space. Markers 15 and
     16 are the sockets that hold the weapons of slot 0 and 1."""
-    for c in container.parse(buf):
-        if c.ext != "mkd" or buf[c.payload:c.payload + 4] not in (b"mk2\0", b"mkd\0"):
-            continue
-        count, table = struct.unpack_from("<H2xI", buf, c.payload + 4)
-        out = []
-        for i in range(count):
-            at = c.payload + table + 16 * i
-            if at + 16 > c.end:
-                break
-            x, y, z, bone = struct.unpack_from("<3fi", buf, at)
-            out.append((i, bone, (x, y, z)))
-        return out
-    return []
+    return marker_info(buf).points
