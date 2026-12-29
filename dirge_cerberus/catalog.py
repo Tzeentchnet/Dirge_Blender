@@ -9,6 +9,7 @@ MODEL, TEXTURES = 0x01, 0x02
 MOTIONS = (0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11)     # 0x00 repeats 0x0A
 LEVEL_MODEL, LEVEL_ANIMATION, LEVEL_COLLISION, LEVEL_TEXTURE = 0x12, 0x10, 0x11, 0xFF
 LEVEL_STAGE = 0x01
+HIGHLIGHT = b"spec\0\0\0\0rfd\0"                          # start of a container inside the program
 
 
 class Character:
@@ -69,6 +70,7 @@ class Catalog:
         self.events.sort()
         self._event_clips = None
         self._families = None
+        self._highlight = ()
 
     # -- characters --------------------------------------------------------
 
@@ -85,6 +87,20 @@ class Catalog:
     def textures(self, character):
         code = character.base | TEXTURES
         return self.archive.read(code) if code in self.archive else b""
+
+    def highlight(self):
+        """Reflection map that all models share, or None if the source lacks the game's program."""
+        if self._highlight == ():
+            self._highlight = None
+            program = self.archive.program()
+            at = program.find(HIGHLIGHT)
+            if at >= 0:
+                size = struct.unpack_from("<I", program, at + 0x0C)[0]
+                buf = program[at:at + size]
+                chunk = next((c for c in container.parse(buf) if c.ext == "tm2"), None)
+                if chunk is not None:
+                    self._highlight = texture.tim2(buf, chunk.payload, "highlight")
+        return self._highlight
 
     def bones(self, character):
         """Number of bones of a character's skeleton."""

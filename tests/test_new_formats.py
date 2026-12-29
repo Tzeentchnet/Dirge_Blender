@@ -8,6 +8,7 @@ import importlib
 import os
 import struct
 import sys
+import tempfile
 import types
 import unittest
 
@@ -22,6 +23,7 @@ cloth, collision, gs, level, motion, skeleton, smd, stage, tad, texture = (
     importlib.import_module("dirge_cerberus.core." + n)
     for n in ("cloth", "collision", "gs", "level", "motion", "skeleton", "smd", "stage", "tad", "texture")
 )
+archive, catalog = importlib.import_module("dirge_cerberus.core.archive"), importlib.import_module("dirge_cerberus.catalog")
 
 
 def _make_rfd(name, chunks):
@@ -202,6 +204,27 @@ class TestTextureEnhancements(unittest.TestCase):
         self.assertAlmostEqual(float(im.rgba_float()[0, 0, 3]), 1.0, places=5)
         self.assertAlmostEqual(float(im.rgba_float_raw()[0, 0, 3]), 255.0 / 128.0, places=5)
         self.assertAlmostEqual(float(im.rgba_float_packed()[0, 0, 3]), 1.0, places=5)
+
+
+class TestHighlight(unittest.TestCase):
+    def test_from_program(self):
+        """The shared reflection map is found inside the program, wherever that puts it."""
+        pixels = np.arange(4 * 2 * 4, dtype=np.uint8)
+        tim = bytearray(0x40)
+        tim[:4] = b"TIM3"
+        struct.pack_into("<IIIHHBBBBHH", tim, 0x10, 0x30 + len(pixels), 0, len(pixels), 0x30, 0, 0, 1, 0, 3, 4, 2)
+        spec = _make_rfd("spec", [("spec", "tm2", bytes(tim) + pixels.tobytes())])
+        with tempfile.TemporaryDirectory() as folder:
+            def add(name, data):
+                with open(os.path.join(folder, name), "wb") as f:
+                    f.write(data)
+            add("FILELIST.BIN", struct.pack("<3I", 12, 12, 0))
+            add("KEL.DAT", b"")
+            add("SLUS-21419.iso", spec)                    # not the program
+            self.assertIsNone(catalog.Catalog(archive.Archive(folder)).highlight())
+            add("SLUS_214.19", b"code" * 5 + b"spec\0\0\0\0text" + spec + b"more")
+            found = catalog.Catalog(archive.Archive(folder)).highlight()
+        np.testing.assert_array_equal(found.rgba, pixels.reshape(2, 4, 4))
 
 
 class TestCloth(unittest.TestCase):

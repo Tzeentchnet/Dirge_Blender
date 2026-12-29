@@ -286,7 +286,8 @@ So the texture's alpha is a mask that says where the surface shines. Vincent's h
 half, his metal parts have 128 and 172.
 
 The map is picture `first map + number − 1` of the model. The shared map is not in the archive but in the program: a 16 × 16 white
-highlight named `spec` (US release: 0x4619c0). About a quarter of the triangle groups with a reflection use it, mostly those of weapons.
+highlight named `spec` (US release: 0x4619c0), which the importer finds by that name. About a quarter of the triangle groups with a
+reflection use it, mostly those of weapons.
 
 In the program (US release) the setup is at 0x5af998, the matrix at 0x5b10f0, and the VU1 code at 0x467a94. The second drawing uses
 `ALPHA` 0x58 = Cs × Ad + Cd. Flag 0x20 would fade to the map (0x54), but nothing on the disc uses it.
@@ -484,7 +485,6 @@ Compared with the formulas above, bones in Blender 5.2 differ by less than 0.001
 
 Simplified on purpose:
 
-- The shared reflection map is not read from the program. A model's own first map stands in for it; models without maps get no reflection.
 - Texture alpha above 0x80 is cut off at opaque.
 - The second drawing pass of 32 level objects is ignored.
 

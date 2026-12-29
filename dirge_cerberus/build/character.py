@@ -212,8 +212,10 @@ def _attach_tad_action(material, run, name):
     common.assign_action(tree, action, slot)
 
 
-def build_mesh(collection, armature, name, parts, table, source, options, face=None):
-    """One mesh object made of decoded ``smd`` parts, given as (number in the model, part)."""
+def build_mesh(collection, armature, name, parts, table, source, options, face=None, highlight=None):
+    """One mesh object made of decoded ``smd`` parts, given as (number in the model, part).
+
+    ``highlight`` is the reflection map that all models share."""
     positions, normals, faces, uv, colour, index, loops = [], [], [], [], [], [], []
     weights, slots, made, used = [], [], {}, 0
     pin_verts = []
@@ -244,7 +246,7 @@ def build_mesh(collection, armature, name, parts, table, source, options, face=N
             key = d.slot, d.alpha_test, mirror
             if key not in made:
                 made[key] = len(slots)
-                slots.append(_material(name, key, table, source, options, armature, face))
+                slots.append(_material(name, key, table, source, options, armature, face, highlight))
             faces.append(tri + used)
             loops.append(part.normals[tri].reshape(-1, 3))
             uv.append(d.uv[:, [0, 2, 1]].reshape(-1, 2))
@@ -331,7 +333,7 @@ def build_mesh(collection, armature, name, parts, table, source, options, face=N
     return ob
 
 
-def _material(name, key, table, source, options, armature, face=None):
+def _material(name, key, table, source, options, armature, face, highlight):
     slot, alpha, mirror = key
 
     def picture(number):
@@ -343,9 +345,12 @@ def _material(name, key, table, source, options, armature, face=None):
     animated = face is not None and slot >= 0 and table.entry_index(slot) == face.entry
     base = None if animated else picture(slot)
     reflection = None
-    if mirror and options["reflections"] and table is not None:
+    if mirror and options["reflections"]:
         environment, shine, not_on_opaque = mirror
-        reflection = picture(table.environment_slot(environment if environment not in (0, 255) else 1))
+        if environment:
+            reflection = picture(table.environment_slot(environment))
+        elif highlight is not None:
+            reflection = materials.image(highlight, "program/highlight", "dirge_highlight")
         if reflection is not None:
             reflection = reflection, shine, not_on_opaque
     label = "%s_%02d" % (name, slot) if slot >= 0 else name + "_plain"
@@ -404,7 +409,8 @@ def build(context, catalog, character, options=None):
         for i, p in enumerate(parts):                      # chunk names repeat; number them
             same = sum(1 for n, _q in groups if n.startswith(p.name))
             groups.append((p.name + ("_%d" % same if same else ""), [(i, p)]))
-    meshes = [build_mesh(collection, armature, n, p, table, source, options, face)
+    highlight = catalog.highlight() if options["reflections"] else None
+    meshes = [build_mesh(collection, armature, n, p, table, source, options, face, highlight)
               for n, p in groups]
     meshes = [m for m in meshes if m is not None]
     if any(CLOTH_VERTEX in m.data.attributes for m in meshes):

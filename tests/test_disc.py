@@ -22,6 +22,7 @@ sys.modules.setdefault("dirge_cerberus", _package)
 archive, container, gs, level, motion, skeleton, smd, texture = (
     importlib.import_module("dirge_cerberus.core." + n)
     for n in ("archive", "container", "gs", "level", "motion", "skeleton", "smd", "texture"))
+catalog = importlib.import_module("dirge_cerberus.catalog")
 
 ISO = sys.argv.pop() if len(sys.argv) > 1 and os.path.exists(sys.argv[-1]) else os.environ.get("DIRGE_ISO", "")
 os.environ["DIRGE_ISO"] = ISO                              # for the worker processes
@@ -130,6 +131,10 @@ class Disc(unittest.TestCase):
                             masked.add(code)
         self.assertGreater(st["own"], 700)
         self.assertEqual((st["no such map"], st["no strength"], len(masked)), (0, 0, 8), st)
+        shared = catalog.Catalog(disc()).highlight().rgba[..., :3].astype(int)
+        self.assertEqual(shared.shape, (16, 16, 3))
+        self.assertLess(np.ptp(shared, axis=2).max(), 9)                          # white
+        self.assertGreater(shared[9:12, 6:10].min(), shared[[0, 0, -1, -1], [0, -1, 0, -1]].max() + 20)
         print(dict(st))
 
     def test_clips(self):

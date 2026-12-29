@@ -6,11 +6,13 @@ Both are read straight out of the ISO, so nothing has to be extracted first.
 A folder that holds loose ``FILELIST.BIN`` + ``KEL.DAT`` copies works as well.
 """
 import os
+import re
 import struct
 import zlib
 from collections import OrderedDict
 
 SECTOR = 0x800
+PROGRAM = re.compile(r"(SLUS|SLES|SLPM|SLPS|SCES|SCUS|SLKA)_\d{3}\.\d{2}")     # name of the game's program
 
 
 class ArchiveError(Exception):
@@ -90,6 +92,7 @@ class Archive:
     def __init__(self, source):
         self.source = source
         self.serial = ""
+        self._program = None
         if os.path.isdir(source):
             flist, kel = self._open_folder(source)
         else:
@@ -109,19 +112,22 @@ class Archive:
                 flist = _Slice(path, off, size)
             elif base == "KEL.DAT":
                 kel = _Slice(path, off, size)
-            elif base[:4] in ("SLUS", "SLES", "SLPM", "SLPS", "SCES", "SCUS", "SLKA"):
+            elif PROGRAM.fullmatch(base):
                 self.serial = base.replace("_", "-").replace(".", "")
+                self._program = _Slice(path, off, size)
         if flist is None or kel is None:
             raise ArchiveError("FILELIST.BIN / KEL.DAT not found: not a Dirge of Cerberus disc")
         return flist, kel
 
-    @staticmethod
-    def _open_folder(path):
+    def _open_folder(self, path):
         found = {}
         for root, _dirs, names in os.walk(path):
             for n in names:
                 if n.upper() in ("FILELIST.BIN", "KEL.DAT"):
                     found.setdefault(n.upper(), os.path.join(root, n))
+                elif PROGRAM.fullmatch(n.upper()) and self._program is None:
+                    file = os.path.join(root, n)
+                    self._program = _Slice(file, 0, os.path.getsize(file))
         if len(found) != 2:
             raise ArchiveError("folder needs both FILELIST.BIN and KEL.DAT: %s" % path)
         return tuple(_Slice(p, 0, os.path.getsize(p)) for p in (found["FILELIST.BIN"], found["KEL.DAT"]))
@@ -178,6 +184,10 @@ class Archive:
             _c, old = self._cache.popitem(last=False)
             self._cached -= len(old)
         return data
+
+    def program(self):
+        """The game's program, or nothing if the source is a folder without it."""
+        return self._program.read(0, self._program.size) if self._program else b""
 
     def head(self, code, length=0x400):
         """The first bytes of a member, without unpacking all of it."""

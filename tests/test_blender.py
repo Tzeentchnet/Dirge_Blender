@@ -502,6 +502,22 @@ class Reflections(Case):
                 found.add((base, shine[0], round(m["dirge_reflection"] * 255)))
         self.assertEqual(found, {("p000_1_b", "envmap1", 128), ("p000_1_b", "envmap1", 172), ("p000_1_c", "envmap2", 48)})
 
+    def test_shared_map(self):
+        """Parts that name no map of their model get the one that all models share."""
+        def maps(key):
+            bpy.ops.dirge.import_character(source=ISO, key=key)
+            return {(round(m["dirge_reflection"] * 255), n.image.name.split("_mesh_")[-1])
+                    for m in bpy.context.active_object.children[0].data.materials if "dirge_reflection" in m
+                    for n in m.node_tree.nodes if n.type == "TEX_IMAGE" and ("envmap" in n.image.name or n.image.name == "dirge_highlight")}
+        # The glasses have 192.
+        self.assertEqual(maps("n014"), {(192, "dirge_highlight"), (42, "dirge_highlight"), (48, "envmap2"), (80, "envmap1")})
+        self.assertEqual({name for _strength, name in maps("m000")}, {"dirge_highlight"})     # one picture for both
+        for key in ("n014", "m000"):
+            session.current()._highlight = None            # as with a folder that lacks the program
+            bpy.ops.dirge.import_character(source=ISO, key=key)
+            self.assertFalse(any("dirge_highlight" in n.image.name for m in bpy.context.active_object.children[0].data.materials
+                                 for n in m.node_tree.nodes if n.type == "TEX_IMAGE"), key)
+
     def test_colours(self):
         """Rendered colours are those of the console: texture + map x strength x alpha of the texture."""
         def picture(name, *rows):
