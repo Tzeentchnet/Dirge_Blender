@@ -9,7 +9,7 @@ from ..core import cloth as core_cloth
 from ..core import smd, tad, texture
 from ..core.motion import TICKS_PER_FRAME
 from ..core.skeleton import marker_info, quat_matrix
-from . import common, expression, materials
+from . import common, expression, face_rig, materials
 
 CHARACTER, AXIS, SCALE = "dirge_character", "dirge_bone_axis", "dirge_scale"
 DETAIL = "dirge_detail"
@@ -391,6 +391,8 @@ def build(context, catalog, character, options=None):
     armature[SCALE], armature[DETAIL] = options["scale"], variant
     if face is not None:
         expression.install(armature, character.key, face)
+    elif options.get("tex_anims", True):
+        face_rig.install(armature, catalog, character.key, skeleton, build_action)
     source = "%08x/%d" % (character.code, variant)
     groups = [(character.key + "_mesh", list(enumerate(parts)))]
     if not options["join_parts"]:
@@ -444,15 +446,15 @@ def _total_scales(clip, skeleton):
     return out
 
 
-def build_action(armature, skeleton, clip, name, start=1, root_motion=True):
-    """Action that plays a clip on an imported armature. Returns (action, slot)."""
+def build_action(armature, skeleton, clip, name, start=1, root_motion=True, bones=None):
+    """Action that plays a clip on an imported armature, or only on some bones. Returns (action, slot)."""
     if clip.bones != skeleton.count:
         raise ValueError("clip %s is for %d bones, the armature has %d"
                          % (clip.name, clip.bones, skeleton.count))
     scale, axes = armature[SCALE], armature[AXIS]
     action, slot, bag = common.new_action(name, "OBJECT", armature.name)
     totals = _total_scales(clip, skeleton)
-    for i in range(skeleton.count):
+    for i in range(skeleton.count) if bones is None else bones:
         bone = bone_name(i)
         path = 'pose.bones["%s"].' % bone
         axis = _BONE_AXES[axes[i]]

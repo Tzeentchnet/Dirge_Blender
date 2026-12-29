@@ -3,8 +3,8 @@
 import bpy
 
 from . import session
-from .build import expression
-from .operators import expressive
+from .build import expression, face_rig
+from .operators import expressions, expressive
 
 
 class DIRGE_UL_characters(bpy.types.UIList):
@@ -163,18 +163,32 @@ class DIRGE_PT_expressions(_Panel, bpy.types.Panel):
 
     def draw(self, context):
         layout, state = self.layout, context.window_manager.dirge
-        data = expressive(context).data
-        column = layout.column()
-        column.use_property_split = True                   # with the diamond that keys the property
-        column.prop(data, expression.PATH, text="Expression")
+        armature = expressive(context)
+        helper = expressions(armature)
+        if helper is expression:
+            column = layout.column()
+            column.use_property_split = True               # with the diamond that keys the property
+            column.prop(armature.data, expression.PATH, text="Expression")
 
+        shown = helper.current(armature)
         grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
-        for name, label, _description, number in expression.choices(expressive(context)):
-            operator = grid.operator("dirge.key_expression", text=label, depress=data[expression.EXPRESSION] == number)
-            operator.name, operator.insert = name, state.expression_keys
-        layout.prop(state, "expression_keys")
+        for name, label, _description, chosen in helper.choices(armature):
+            operator = grid.operator("dirge.key_expression", text=label, depress=shown == chosen)
+            operator.name, operator.insert, operator.blend = name, state.expression_keys, state.expression_blend
+        row = layout.row()
+        row.prop(state, "expression_keys")
+        if helper is face_rig:
+            sub = row.row()
+            sub.active = state.expression_keys
+            sub.prop(state, "expression_blend")
+            header, body = layout.panel("dirge_face_sliders", default_closed=True)
+            header.label(text="Sliders")
+            if body:
+                body.use_property_split = True
+                for label, path in face_rig.sliders(armature):
+                    body.prop(armature.data, path, text=label, slider=True)
 
-        animations = expression.runs(expressive(context))
+        animations = helper.runs(armature)
         if animations:
             layout.label(text="Key a whole animation:")
             grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)

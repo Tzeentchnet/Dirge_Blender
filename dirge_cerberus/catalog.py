@@ -149,6 +149,13 @@ class Catalog:
         chunk = next(c for c in container.parse(buf) if c.index == ref.index)
         return motion.Clip(buf, chunk)
 
+    def clip(self, code, name):
+        """Clip of a file by its name, or None if this disc does not have it."""
+        if code not in self.archive:
+            return None
+        ref = next((r for r in self._clips_of(code, "") if r.name == name), None)
+        return self.load_clip(ref) if ref else None
+
     # -- levels ------------------------------------------------------------
 
     def zone(self, number):

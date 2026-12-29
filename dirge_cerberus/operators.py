@@ -16,7 +16,7 @@ from bpy_extras.io_utils import ImportHelper
 from . import session
 from .build import character as build_character
 from .build import collision as build_collision
-from .build import common, expression
+from .build import common, expression, face_rig
 from .build import level as build_level
 from .build import stage as build_stage
 from .catalog import rig
@@ -318,7 +318,14 @@ def _armature(context):
 def expressive(context):
     """Armature of the active model when it has facial expressions, or None."""
     armature = _armature(context)
-    return armature if armature is not None and expression.EXPRESSION in armature.data else None
+    return armature if armature is not None and expressions(armature) else None
+
+
+def expressions(armature):
+    """The module that handles the expressions of a model: pictures of eyes or bones. None without any."""
+    if expression.EXPRESSION in armature.data:
+        return expression
+    return face_rig if face_rig.FACE in armature.data else None
 
 
 class _Expression:
@@ -353,14 +360,17 @@ class DIRGE_OT_key_expression(_Expression, bpy.types.Operator):
 
     name: StringProperty(name="Expression", description="Name or label of the expression, such as Angry")
     insert: BoolProperty(name="Insert Key", default=True, options={"SKIP_SAVE"}, description="Off: only show the expression")
+    blend: IntProperty(name="Blend", default=6, min=0, soft_max=30, options={"SKIP_SAVE"},
+                       description="Frames in which a face with bones changes; it is done at the key. Pictures change at once")
 
     def run(self, context, armature):
-        _name, label, _description, number = expression.find(expression.choices(armature), self.name)
+        helper = expressions(armature)
+        _name, label, _description, chosen = expression.find(helper.choices(armature), self.name)
         if not self.insert:
-            expression.show(armature, number)
+            helper.show(armature, chosen)
             return "%s shows, without a key" % label
-        expression.key(armature, {self.frame: number})
-        expression.refresh(armature, context.scene.frame_current)
+        helper.choose(armature, chosen, self.frame, self.blend)
+        helper.refresh(armature, context.scene.frame_current)
         return "Keyed %s at frame %d" % (label, self.frame)
 
 
@@ -374,10 +384,10 @@ The expression from before returns at its end"""
     repeat: IntProperty(name="Repeat", default=1, min=1, soft_max=20, options={"SKIP_SAVE"})
 
     def run(self, context, armature):
-        run = expression.find(expression.runs(armature), self.name)
-        render = context.scene.render
-        end = expression.play(armature, run, self.frame, render.fps / render.fps_base, self.repeat)
-        expression.refresh(armature, context.scene.frame_current)
+        helper, render = expressions(armature), context.scene.render
+        run = expression.find(helper.runs(armature), self.name)
+        end = helper.play(armature, run, self.frame, render.fps / render.fps_base, self.repeat)
+        helper.refresh(armature, context.scene.frame_current)
         return "Keyed %s from frame %d to %d" % (run["label"], self.frame, end)
 
 
@@ -393,9 +403,10 @@ class DIRGE_OT_clear_expression(_Expression, bpy.types.Operator):
         return "Remove all expression keys of the model" if properties.everything else cls.__doc__
 
     def run(self, context, armature):
-        if not expression.clear(armature, None if self.everything else self.frame):
+        helper = expressions(armature)
+        if not helper.clear(armature, None if self.everything else self.frame):
             raise ValueError("No expression is keyed" + ("" if self.everything else " at frame %d" % self.frame))
-        expression.refresh(armature, context.scene.frame_current)
+        helper.refresh(armature, context.scene.frame_current)
         return "Removed all expression keys" if self.everything else "Removed the key at frame %d" % self.frame
 
 

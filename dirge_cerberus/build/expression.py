@@ -84,18 +84,32 @@ def find(entries, name):
     raise ValueError("No expression %r. There are: %s" % (name, "; ".join(label for (_n, label), _e in pairs)))
 
 
-def _curve(data):
-    """(channel bag, curve) of the property; the curve is None when nothing is keyed."""
+def current(armature):
+    return armature.data[EXPRESSION]
+
+
+def channel_bag(data, make=False):
+    """Where the keys of the face are, or None. ``make`` adds an action for them if there is none."""
     animation = data.animation_data
     if animation is None or animation.action is None or animation.action_slot is None:
-        return None, None
+        if not make:
+            return None
+        action, slot, bag = common.new_action(data.name + "_face", "ARMATURE", data.name)
+        action.use_fake_user = True
+        common.assign_action(data, action, slot)
+        return bag
     for layer in animation.action.layers:
         for strip in layer.strips:
-            bag = strip.channelbag(animation.action_slot)
-            curve = bag.fcurves.find(PATH) if bag else None
-            if curve:
-                return bag, curve
-    return None, None
+            bag = strip.channelbag(animation.action_slot, ensure=make)
+            if bag:
+                return bag
+    return None
+
+
+def _curve(data):
+    """(channel bag, curve) of the property; the curve is None when nothing is keyed."""
+    bag = channel_bag(data)
+    return bag, bag.fcurves.find(PATH) if bag else None
 
 
 def number_at(armature, frame):
@@ -121,14 +135,15 @@ def key(armature, numbers):
     """Key expressions, given as {frame: number}. Each holds until the next key.
     Call ``refresh`` afterwards."""
     data = armature.data
-    animation = data.animation_data
-    if animation is None or animation.action is None:
-        action, slot, _bag = common.new_action(armature.name + "_face", "ARMATURE", data.name)
-        action.use_fake_user = True
-        common.assign_action(data, action, slot)
+    channel_bag(data, make=True)
     for frame, number in sorted(numbers.items()):
         data[EXPRESSION] = number
         data.keyframe_insert(PATH, frame=frame, group="Expression")
+
+
+def choose(armature, number, frame, _blend):
+    """Key one expression. Pictures change at once, so there is nothing to blend."""
+    key(armature, {frame: number})
 
 
 def play(armature, run, frame, fps, repeat=1):

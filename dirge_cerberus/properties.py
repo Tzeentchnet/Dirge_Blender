@@ -88,10 +88,12 @@ class DirgeState(bpy.types.PropertyGroup):
     markers: BoolProperty(name="Attachment Points", default=False,
                           description="Add empties where the game attaches weapons and effects")
     tex_anims: BoolProperty(name="Texture Animations", default=True,
-                            description="Import blinks and the other expressions of the face")
+                            description="Import blinks and the other expressions of the face, as pictures or as sliders")
     expression_keys: BoolProperty(name="Insert Keys", default=True,
                                   description="Key an expression at the current frame when it is chosen. "
                                               "Off: only show it")
+    expression_blend: IntProperty(name="Blend", default=6, min=0, soft_max=30,
+                                  description="Frames in which the face changes. It is done at the key")
     cloth_data: BoolProperty(name="Cloth Data", default=True,
                              description="Create pin vertex group and store PS2 cloth parameters")
     bake_cloth: BoolProperty(name="Bake Cloth Simulation", default=False,

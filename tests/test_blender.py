@@ -15,8 +15,8 @@ sys.path.insert(0, ROOT)
 ISO = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else os.environ.get("DIRGE_ISO", "")
 
 import dirge_cerberus                                      # noqa: E402
-from dirge_cerberus import session                         # noqa: E402
-from dirge_cerberus.build import character, common, expression      # noqa: E402
+from dirge_cerberus import faces, session                  # noqa: E402
+from dirge_cerberus.build import character, common, expression, face_rig     # noqa: E402
 from dirge_cerberus.core import cloth, skeleton, smd, tad, texture     # noqa: E402
 
 
@@ -329,10 +329,113 @@ class Characters(Case):
                 at = np.s_[eye.dy:eye.dy + eye.height, eye.dx:eye.dx + eye.width]
                 self.assertGreater(np.abs(tiles[numbers[label] - 1][at] - tiles[0][at]).max(), 0.02, label)
 
+    def head(self, armature, clip=None, frame=0):
+        """Matrices of the bones against the head, now in Blender or in a frame of a clip of the game."""
+        if clip is None:
+            pose = armature.evaluated_get(bpy.context.evaluated_depsgraph_get()).pose.bones
+            world = [np.array(pose[character.bone_name(i)].matrix) for i in range(len(pose))]
+        else:
+            bones = skeleton.load(session.current().model(session.current().character("n013")))
+            world = []
+            for i, m in enumerate(bones.compose(*clip.pose(frame, bones))):
+                world.append(np.eye(4))
+                world[i][:3, :3] = common.AXES @ m[:3, :3] @ character._BONE_AXES[armature[character.AXIS][i]]
+                world[i][:3, 3] = common.points(m[None, :3, 3], armature[character.SCALE])[0]
+        return np.array([np.linalg.inv(world[7]) @ m for m in world])
+
+    def test_face_poses(self):
+        """Every expression is the one of its clip; the eyes and the body stay with the clip that plays."""
+        catalog, face = session.current(), faces.FACES["n013"]
+        bpy.ops.dirge.import_character(key="n013")
+        armature, scene = bpy.context.active_object, bpy.context.scene
+        choices = face_rig.choices(armature)
+        self.assertEqual([c[1] for c in choices], ["Automatic"] + [p.label for p in face.poses])
+        self.assertEqual(len(face.poses), 12)
+        self.assertFalse({31, 32} & set(face.bones), "the eyes")
+        bpy.ops.dirge.import_animation(clip_source="SCENES", names="tr703sk")
+        playing = catalog.clip(0x0C2DA406, "tr703sk")
+        scene.frame_set(1 + 530)
+        body = self.head(armature, playing, 530)
+        np.testing.assert_allclose(self.head(armature), body, atol=2e-3)
+        others = [i for i in range(len(armature.data.bones)) if i not in face.bones]
+        for pose, (name, label, _description, _property) in zip(face.poses, choices[1:]):
+            self.assertEqual(bpy.ops.dirge.key_expression(name=label, insert=False), {"FINISHED"})
+            got, clip = self.head(armature), catalog.clip(pose.code, pose.clip)
+            expected = self.head(armature, clip, pose.frame)[list(face.bones)]
+            np.testing.assert_allclose(got[list(face.bones)], expected, atol=2e-3, err_msg=label)
+            np.testing.assert_allclose(got[others], body[others], atol=2e-3, err_msg=label)
+            self.assertGreater(np.abs(got - body).max(), 0.05, label)
+        lids = list(face.blink.bones)
+        armature.data["face_blink"] = 1.0                  # over the last expression
+        armature.data.update_tag()
+        blinking = self.head(armature)
+        shut = self.head(armature, catalog.clip(face.blink.code, face.blink.clip), face.blink.frame)
+        np.testing.assert_allclose(blinking[lids], shut[lids], atol=2e-3)
+        armature.data["face_blink"] = 0.0
+        bpy.ops.dirge.key_expression(name="auto", insert=False)
+        np.testing.assert_allclose(self.head(armature), body, atol=2e-3)
+        self.assertIsNone(armature.data.animation_data)
+
+    def sliders(self, armature, frames):
+        """{frame: {slider: value}} of what is not 0."""
+        out = {}
+        for frame in frames:
+            bpy.context.scene.frame_set(frame)
+            data = armature.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            out[frame] = {n[5:]: round(data[n], 3) for n in data.keys() if n.startswith("face_") and data[n] > 5e-4}
+        return out
+
+    def test_face_keys(self):
+        bpy.ops.dirge.import_character(key="n013")
+        armature, scene, op = bpy.context.active_object, bpy.context.scene, bpy.ops.dirge
+        scene.render.fps = 30
+        op.key_expression(name="Smile", frame=20)
+        op.key_expression(name="Sad", frame=60, blend=10)
+        only = self.sliders(armature, (1, 14, 17, 20, 40, 50, 55, 60, 90))
+        self.assertEqual({f: only[f] for f in (1, 14, 20, 40, 50, 60, 90)},
+                         {1: {}, 14: {}, 20: {"smile": 1}, 40: {"smile": 1}, 50: {"smile": 1}, 60: {"sad": 1}, 90: {"sad": 1}})
+        self.assertAlmostEqual(only[17]["smile"], 0.5, 2)
+        self.assertAlmostEqual(only[55]["smile"] + only[55]["sad"], 1, 2)
+        # One in between holds until the next one fades in, although that was keyed before.
+        op.key_expression(name="angry", frame=35)
+        self.assertEqual(self.sliders(armature, (20, 29, 35, 50, 60)), {
+            20: {"smile": 1}, 29: {"smile": 1}, 35: {"angry": 1}, 50: {"angry": 1}, 60: {"sad": 1}})
+        op.key_expression(name="Shout", frame=35)          # instead of it
+        self.assertEqual(self.sliders(armature, (29, 35, 50, 60)), {29: {"smile": 1}, 35: {"shout": 1}, 50: {"shout": 1}, 60: {"sad": 1}})
+        op.key_expression(name="Glare", frame=57, blend=0)  # inside the fade of the next one
+        self.assertEqual(self.sliders(armature, (50, 56, 57, 60)), {50: {"shout": 1}, 56: {"shout": 1}, 57: {"glare": 1}, 60: {"sad": 1}})
+        scene.frame_set(57)
+        self.assertEqual(op.clear_expression(), {"FINISHED"})
+        op.clear_expression(frame=35)
+        self.assertEqual(self.sliders(armature, (20, 35, 60)), {20: {"smile": 1}, 35: {"smile": 1}, 60: {"sad": 1}})
+        with self.assertRaises(RuntimeError):
+            op.clear_expression(frame=35)
+        op.clear_expression(frame=20)                      # the first one: nothing shows until the next
+        self.assertEqual(self.sliders(armature, (1, 20, 55, 60)), {1: {}, 20: {}, 55: {}, 60: {"sad": 1}})
+        op.key_expression(name="Smile", frame=20)
+        self.assertEqual(self.sliders(armature, (1, 14, 20, 55, 60)), {1: {}, 14: {}, 20: {"smile": 1}, 55: {"smile": 1}, 60: {"sad": 1}})
+        # A blink: shut after 2 frames, opening at 4, over at 7; the next begins 12 frames later.
+        for _again in range(2):
+            self.assertEqual(op.play_expression(name="Blink", frame=70, repeat=2), {"FINISHED"})
+            self.assertEqual(self.sliders(armature, (69, 70, 72, 74, 77, 80, 82, 84, 86, 89, 95)), {
+                f: {"sad": 1, "blink": 1} if f in (72, 74, 84, 86) else {"sad": 1} for f in (69, 70, 72, 74, 77, 80, 82, 84, 86, 89, 95)})
+        op.play_expression(name="Blink", frame=73)         # replaces the first one, which it overlaps
+        self.assertEqual([f for f, s in self.sliders(armature, range(68, 92)).items() if s.get("blink") == 1], [75, 76, 77, 84, 85, 86])
+        op.clear_expression(frame=74)                      # only the one that runs then
+        self.assertEqual(self.sliders(armature, (1, 76, 85)), {1: {}, 76: {"sad": 1}, 85: {"sad": 1, "blink": 1}})
+        # The face keeps its keys when the body plays something else.
+        action = armature.data.animation_data.action
+        op.import_animation(clip_source="SCENES", names="md502sk")
+        self.assertEqual(armature.data.animation_data.action, action)
+        self.assertEqual(op.clear_expression(everything=True), {"FINISHED"})
+        self.assertEqual(self.sliders(armature, (1, 20, 60, 85)), {1: {}, 20: {}, 60: {}, 85: {}})
+        self.assertEqual(op.key_expression(name="Automatic", frame=10), {"FINISHED"})
+
     def test_no_expressions(self):
-        for options in ({"key": "p000", "tex_anims": False}, {"key": "w003"}):
+        for options in ({"key": "p000", "tex_anims": False}, {"key": "n013", "tex_anims": False}, {"key": "w003"}):
             bpy.ops.dirge.import_character(**options)
             self.assertNotIn(expression.EXPRESSION, bpy.context.active_object.data)
+            self.assertNotIn(face_rig.FACE, bpy.context.active_object.data)
             self.assertFalse(bpy.ops.dirge.key_expression.poll())
 
     def test_cloth_sides(self):
