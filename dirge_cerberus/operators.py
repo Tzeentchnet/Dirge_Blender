@@ -1,0 +1,379 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Operators. The import operators take plain arguments, so scripts can call them:
+
+    bpy.ops.dirge.import_character(source="game.iso", key="p000", clips="ALL")
+    bpy.ops.dirge.import_animation(key="p000", names="h_wk,h_rn")
+    bpy.ops.dirge.import_level(zone=128, parts="0,3")
+"""
+import struct
+import time
+import traceback
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
+from bpy_extras.io_utils import ImportHelper
+
+from . import session
+from .build import character as build_character
+from .build import common
+from .build import level as build_level
+from .catalog import rig
+from .core.archive import ArchiveError
+from .core.level import LevelError
+from .core.motion import MotionError
+from .core.skeleton import SkeletonError
+from .core.smd import MeshError
+from .properties import SHADING
+
+_ERRORS = (ArchiveError, SkeletonError, MeshError, MotionError, LevelError, KeyError, ValueError,
+           struct.error, OSError)
+
+
+def _text(error):
+    return str(error.args[0]) if isinstance(error, KeyError) and error.args else str(error)
+
+
+# -- lists of the sidebar -----------------------------------------------------
+
+def _selected(items, index):
+    return items[index] if 0 <= index < len(items) else None
+
+
+def list_disc(state, catalog):
+    state.characters.clear()
+    for c in catalog.characters:
+        item = state.characters.add()
+        item.name, item.key, item.letter = c.title, c.key, c.letter
+    state.zones.clear()
+    for z in catalog.zones:
+        item = state.zones.add()
+        item.name, item.number, item.parts = "%d  %s" % (z.number, z.name), z.number, len(z.chunks)
+    state.character = state.zone = 0
+
+
+def clip_refs(catalog, character, source):
+    """Clips that fit a character: its own, those of cut scenes, or of models with its skeleton."""
+    if source == "SCENES":
+        return catalog.event_clips(character)
+    if source == "OTHERS":
+        return catalog.related_clips(character)
+    return catalog.clips(character)
+
+
+def list_clips(state):
+    state.clips.clear()
+    catalog = session.current()
+    chosen = _selected(state.characters, state.character)
+    if catalog is None or chosen is None:
+        return
+    try:
+        refs = clip_refs(catalog, catalog.character(chosen.key), state.clip_source)
+    except _ERRORS as e:
+        print("Dirge: cannot list the animations of %s: %s" % (chosen.key, _text(e)))
+        return
+    for r in refs:
+        item = state.clips.add()
+        item.name, item.source, item.frames = r.name, r.source, r.frames
+        item.code, item.index = "%08x" % r.code, r.index
+    state.clip = 0
+
+
+def list_parts(state):
+    state.parts.clear()
+    catalog = session.current()
+    chosen = _selected(state.zones, state.zone)
+    if catalog is None or chosen is None:
+        return
+    for number in catalog.zone(chosen.number).chunks:
+        item = state.parts.add()
+        item.number, item.name = number, "Part %02X" % number
+
+
+# -- disc ---------------------------------------------------------------------
+
+class DIRGE_OT_open_disc(bpy.types.Operator, ImportHelper):
+    """Choose the disc image of Dirge of Cerberus: Final Fantasy VII and list what it holds"""
+    bl_idname = "dirge.open_disc"
+    bl_label = "Open Dirge of Cerberus Disc"
+
+    filter_glob: StringProperty(default="*.iso;*.bin;*.img;*.dat", options={"HIDDEN"})
+    again: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    def invoke(self, context, event):
+        source = session.default_source()
+        if self.again and source:
+            self.filepath = source
+            return self.execute(context)
+        self.filepath = source or self.filepath
+        return ImportHelper.invoke(self, context, event)
+
+    def execute(self, context):
+        try:
+            catalog = session.open_disc(self.filepath)
+        except _ERRORS as e:
+            self.report({"ERROR"}, _text(e))
+            return {"CANCELLED"}
+        prefs = session.preferences()
+        if prefs:
+            prefs.source = self.filepath
+        list_disc(context.window_manager.dirge, catalog)
+        self.report({"INFO"}, "%s: %d models, %d levels. See the Dirge tab in the 3D viewport's sidebar (N)" % (
+            catalog.archive.serial or "Disc", len(catalog.characters), len(catalog.zones)))
+        for area in context.screen.areas if context.screen else ():
+            if area.type == "VIEW_3D":
+                area.spaces.active.show_region_ui = True
+                area.tag_redraw()
+        return {"FINISHED"}
+
+
+class _Import:
+    """What the import operators share."""
+    bl_options = {"REGISTER", "UNDO"}
+
+    source: StringProperty(name="Disc Image", options={"SKIP_SAVE"},
+                           description="ISO of the game. Empty: the one that is open, or set in the preferences")
+
+    @classmethod
+    def poll(cls, context):
+        if context.mode != "OBJECT":
+            cls.poll_message_set("Switch to Object Mode first")
+            return False
+        return True
+
+    def execute(self, context):
+        try:
+            if self.source or session.current() is None:
+                catalog = session.open_disc(self.source or session.default_source())
+            else:
+                catalog = session.current()
+            start = time.perf_counter()
+            text = self.run(context, catalog)
+        except _ERRORS as e:
+            if isinstance(e, (struct.error, OSError)):     # not a mistake of the user
+                traceback.print_exc()
+            self.report({"ERROR"}, _text(e) or type(e).__name__)
+            return {"CANCELLED"}
+        self.report({"INFO"}, "%s in %.1f s" % (text, time.perf_counter() - start))
+        return {"FINISHED"}
+
+
+# -- characters ---------------------------------------------------------------
+
+CLIPS = [("NONE", "None", "Only the model"), ("SELECTED", "Selected", "The animations ticked in the sidebar"),
+         ("ALL", "All", "Every animation of the list")]
+
+
+def _import_clips(context, catalog, armature, character, refs, root_motion, set_fps):
+    skeleton = rig(catalog.model(character))[0]
+    refs = [r for r in refs if r.bones == skeleton.count]
+    first = None
+    window = context.window_manager
+    window.progress_begin(0, max(len(refs), 1))
+    try:
+        for i, ref in enumerate(refs):
+            clip = catalog.load_clip(ref)
+            made = build_character.build_action(
+                armature, skeleton, clip, "%s_%s" % (armature.get(build_character.CHARACTER, character.key), ref.name),
+                root_motion=root_motion)
+            made[0]["dirge_source"] = "%08x/%d %s" % (ref.code, ref.index, ref.source)
+            first = first or (made, clip)
+            window.progress_update(i)
+    finally:
+        window.progress_end()
+    if first:
+        (action, slot), clip = first
+        common.assign_action(armature, action, slot)
+        if set_fps:
+            scene = context.scene
+            scene.render.fps, scene.render.fps_base = common.FRAME_RATE, 1.0
+            scene.frame_start, scene.frame_end = 1, max(clip.frames, 2)
+            scene.frame_set(1)
+    return len(refs)
+
+
+def _wanted(state, catalog, character, which, names, source):
+    """Clip references for the clips / names arguments of the operators."""
+    refs = clip_refs(catalog, character, source) if which == "ALL" or names else []
+    if names:
+        wanted = [n.strip() for n in names.split(",") if n.strip()]
+        found = [r for r in refs if r.name in wanted]
+        missing = sorted(set(wanted) - {r.name for r in found})
+        if missing:
+            raise ValueError("%s has no animation %s" % (character.key, ", ".join(missing)))
+        return found
+    if which == "SELECTED":
+        ticked = {(int(c.code, 16), c.index) for c in state.clips if c.use}
+        shown = clip_refs(catalog, character, state.clip_source)
+        return [r for r in shown if (r.code, r.index) in ticked]
+    return refs
+
+
+class _Clips:
+    clips: EnumProperty(name="Animations", items=CLIPS, default="NONE", options={"SKIP_SAVE"})
+    names: StringProperty(name="Animation Names", options={"SKIP_SAVE"},
+                          description="Import the animations with these names, separated by commas")
+    clip_source: EnumProperty(name="Animation Source", options={"SKIP_SAVE"}, items=[
+        ("OWN", "Own", "Stored with the model"), ("SCENES", "Cutscenes", "From the cutscenes"),
+        ("OTHERS", "Same Skeleton", "From other models")])
+    root_motion: BoolProperty(name="Root Motion", default=True,
+                              description="Keep the movement over the ground")
+    set_fps: BoolProperty(name="Scene to 30 fps", default=True,
+                          description="Match the frame rate and range of the scene to the animation")
+
+
+class DIRGE_OT_import_character(_Import, _Clips, bpy.types.Operator):
+    """Import a character, weapon or prop with its armature and materials"""
+    bl_idname = "dirge.import_character"
+    bl_label = "Import Dirge of Cerberus Model"
+
+    key: StringProperty(name="Model", description="Letter and number of the model, such as p000")
+    detail: IntProperty(name="Detail Level", min=0, max=7)
+    scale: FloatProperty(name="Scale", default=0.1, min=0.0001, max=100.0)
+    shading: EnumProperty(name="Shading", items=SHADING, default="LIT")
+    join_parts: BoolProperty(name="Join Parts", default=True)
+    merge_seams: BoolProperty(name="Merge Seams", default=True)
+    reflections: BoolProperty(name="Reflections", default=True)
+    markers: BoolProperty(name="Attachment Points", default=False)
+
+    def run(self, context, catalog):
+        character = catalog.character(self.key)
+        refs = _wanted(context.window_manager.dirge, catalog, character, self.clips, self.names, self.clip_source)
+        armature, meshes = build_character.build(context, catalog, character, {
+            "scale": self.scale, "variant": self.detail, "shading": self.shading,
+            "join_parts": self.join_parts, "merge_seams": self.merge_seams,
+            "reflections": self.reflections, "markers": self.markers})
+        count = _import_clips(context, catalog, armature, character, refs, self.root_motion, self.set_fps)
+        if not meshes:
+            self.report({"WARNING"}, "%s has bones but no geometry" % character.key)
+        return "Imported %s%s" % (character.title, " with %d animations" % count if count else "")
+
+
+class DIRGE_OT_import_animation(_Import, _Clips, bpy.types.Operator):
+    """Import animations as actions for the active armature"""
+    bl_idname = "dirge.import_animation"
+    bl_label = "Import Dirge of Cerberus Animations"
+
+    key: StringProperty(name="Model", description="Model that the animations are listed for. "
+                                                  "Empty: the one the armature was imported from")
+
+    @classmethod
+    def poll(cls, context):
+        if not super().poll(context):
+            return False
+        if _armature(context) is None:
+            cls.poll_message_set("Select a model that was imported with this add-on")
+            return False
+        return True
+
+    def run(self, context, catalog):
+        armature = _armature(context)
+        own = catalog.character(armature[build_character.CHARACTER])
+        character = catalog.character(self.key) if self.key else own
+        if catalog.bones(character) != len(armature.data.bones):
+            raise ValueError("The animations of %s do not fit %s: %d bones against %d" % (
+                character.key, armature.name, catalog.bones(character), len(armature.data.bones)))
+        which = "ALL" if self.clips == "NONE" and not self.names else self.clips
+        refs = _wanted(context.window_manager.dirge, catalog, character, which, self.names, self.clip_source)
+        if not refs:
+            raise ValueError("No animation is ticked in the list")
+        # Keys are stored relative to the rest pose, so it must be that of the armature itself.
+        count = _import_clips(context, catalog, armature, own, refs, self.root_motion, self.set_fps)
+        return "Imported %d animations for %s" % (count, armature.name)
+
+
+def _armature(context):
+    ob = context.active_object
+    if ob is not None and ob.type != "ARMATURE":
+        ob = ob.parent
+    if ob is not None and ob.type == "ARMATURE" and build_character.CHARACTER in ob:
+        return ob
+    return None
+
+
+# -- levels -------------------------------------------------------------------
+
+class DIRGE_OT_import_level(_Import, bpy.types.Operator):
+    """Import a level with its materials and moving pieces"""
+    bl_idname = "dirge.import_level"
+    bl_label = "Import Dirge of Cerberus Level"
+
+    zone: IntProperty(name="Zone", description="Number of the zone, such as 128 for Kalm")
+    parts: StringProperty(name="Parts", options={"SKIP_SAVE"},
+                          description="Numbers of the parts to import, separated by commas. Empty: all")
+    scale: FloatProperty(name="Scale", default=0.1, min=0.0001, max=100.0)
+    shading: EnumProperty(name="Shading", items=SHADING, default="UNLIT")
+    animations: BoolProperty(name="Animations", default=True)
+
+    def run(self, context, catalog):
+        zone = catalog.zone(self.zone)
+        parts = [int(p, 0) for p in self.parts.split(",") if p.strip()] or None
+        unknown = [p for p in parts or [] if p not in zone.chunks]
+        if unknown:
+            raise ValueError("Zone %d has no part %s" % (zone.number, ", ".join(map(str, unknown))))
+        window = context.window_manager
+        window.progress_begin(0, 1)
+        try:
+            builder, objects = build_level.build(context, catalog, zone, parts, {
+                "scale": self.scale, "shading": self.shading, "animations": self.animations},
+                window.progress_update)
+        finally:
+            window.progress_end()
+        if builder.missing:
+            self.report({"WARNING"}, "Textures missing on the disc: %s" % ", ".join(
+                "%02x" % n for n in sorted(builder.missing)))
+        for area in context.screen.areas if context.screen else ():
+            if area.type == "VIEW_3D":                     # levels are large: look far enough
+                area.spaces.active.clip_end = max(area.spaces.active.clip_end, 50000 * self.scale)
+        return "Imported %s: %d objects" % (zone.name, len(objects))
+
+
+# -- helpers ------------------------------------------------------------------
+
+class DIRGE_OT_tick(bpy.types.Operator):
+    """Tick or untick every entry of the list"""
+    bl_idname = "dirge.tick"
+    bl_label = "Tick All"
+    bl_options = {"INTERNAL"}
+
+    target: EnumProperty(items=[("clips", "Animations", ""), ("parts", "Parts", "")])
+    value: BoolProperty()
+
+    @classmethod
+    def description(cls, _context, properties):
+        return "Tick every entry of the list" if properties.value else "Untick every entry of the list"
+
+    def execute(self, context):
+        for item in getattr(context.window_manager.dirge, self.target):
+            item.use = self.value
+        return {"FINISHED"}
+
+
+class DIRGE_OT_game_colours(bpy.types.Operator):
+    """Show colours without Blender's film look: sets the view transform of the scene to Standard"""
+    bl_idname = "dirge.game_colours"
+    bl_label = "Use Game Colours"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        context.scene.view_settings.view_transform = "Standard"
+        return {"FINISHED"}
+
+
+_classes = (DIRGE_OT_open_disc, DIRGE_OT_import_character, DIRGE_OT_import_animation,
+            DIRGE_OT_import_level, DIRGE_OT_tick, DIRGE_OT_game_colours)
+
+
+def _menu(self, _context):
+    self.layout.operator(DIRGE_OT_open_disc.bl_idname, text="Dirge of Cerberus disc (.iso)")
+
+
+def register():
+    for c in _classes:
+        bpy.utils.register_class(c)
+    bpy.types.TOPBAR_MT_file_import.append(_menu)
+
+
+def unregister():
+    bpy.types.TOPBAR_MT_file_import.remove(_menu)
+    for c in reversed(_classes):
+        bpy.utils.unregister_class(c)

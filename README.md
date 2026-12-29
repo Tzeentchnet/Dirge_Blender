@@ -1,0 +1,130 @@
+# Dirge of Cerberus importer for Blender
+
+![Vincent standing in the market street of Kalm](docs/images/vincent_in_kalm.jpg)
+
+A Blender 5.2 extension that imports models, animations, materials and levels of *Dirge of Cerberus: Final Fantasy VII*
+(PlayStation 2) straight from your own disc image. Nothing has to be extracted first, and no game data is included here.
+
+| | |
+|---|---|
+| **Models** | 316 characters, weapons and props with armature, weights, normals, vertex colours and all detail levels |
+| **Animations** | 14,632 clips: a model's own, those of the cutscenes, and those of models with the same skeleton |
+| **Materials** | Textures packed into the blend file, transparency, additive and subtractive blending, reflections |
+| **Levels** | 78 zones in 452 parts with baked lighting, moving doors and lifts, scrolling textures |
+
+## Gallery
+
+Everything below was imported with this add-on and rendered in Blender. Only the studio floor, the lamps and the cameras were added.
+
+**Characters**, each posed by one of its animations: Cait Sith, Yuffie, Reeve, Shelke, Vincent, Rosso, Weiss, Nero and Azul
+
+![Nine characters in a row, from Cait Sith on the left to Azul on the right](docs/images/characters.jpg)
+
+**Creatures and machines**: Galian Beast, a hound, Chaos, Behemoth, Cactuar, a giant bird and a walking machine
+
+![Creatures and a walking machine, with Behemoth in the middle](docs/images/creatures.jpg)
+
+**Animations**: seven moments of Vincent's run, `h_rn`
+
+![Vincent running, seen from the side in seven steps](docs/images/run_animation.jpg)
+
+**Weapons and props**, not to scale
+
+![Twelve models, among them Cerberus, Death Penalty, a jukebox and a tanker truck](docs/images/weapons_and_props.jpg)
+
+**Levels**, with the light that is baked into them
+
+| | |
+|---|---|
+| ![Town square at night](docs/images/level_kalm.jpg)<br>Kalm | ![Entrance hall with a long stair](docs/images/level_wro_headquarters.jpg)<br>W.R.O. Headquarters |
+| ![Bridge with five crew members](docs/images/level_airship.jpg)<br>Airship | ![Reactor vessel above green mako](docs/images/level_mako_reactor.jpg)<br>Mako Reactor 0 |
+| ![Walkway towards a tower underground](docs/images/level_deepground.jpg)<br>Deepground | ![Glowing crystal in a cave](docs/images/level_lucrecias_shrine.jpg)<br>Lucrecia's shrine |
+
+## Install
+
+1. Build the zip, or use the one in `dist/` if you have it:
+
+   ```
+   blender --command extension build --source-dir dirge_cerberus --output-dir dist
+   ```
+
+2. In Blender: *Edit > Preferences > Get Extensions*, the arrow menu at the top right, *Install from Disk...*, and choose the zip.
+
+## Use
+
+1. Open the sidebar of the 3D viewport (**N**) and its **Dirge** tab.
+2. *Choose Disc Image...* and pick the ISO. A folder with `FILELIST.BIN` and `KEL.DAT` works too. The path is remembered.
+   *File > Import > Dirge of Cerberus disc* does the same.
+
+**Models.** Pick one and press *Import*. The list can be searched with the arrow below it. Models called "(scenes)" are the
+more detailed versions for cutscenes; they have few or no animations of their own.
+
+**Animations.** Tick some, then import them with the model or add them to the active one. Every clip becomes an action, so you can switch
+between them in the Action Editor. The buttons above the list choose where clips come from:
+
+- *Own*: stored with the model.
+- *Cutscenes*: any scene clip for a skeleton with as many bones. The disc does not say who a clip is for, so clips named after the
+  character come first, and others may look wrong. The first use reads all scenes, which takes a few seconds.
+- *Same Skeleton*: clips of other models, for example of one soldier for another.
+
+**Levels.** Choose a zone and its parts. Moving pieces that a script starts in the game, such as doors, get a muted NLA track: unmute it to
+play the movement. Objects named `..._group` + number are pieces that the game shows only at certain times.
+
+The game never shows all parts of a zone at once, and some parts bring a coarse copy of their neighbours. If a floor or wall looks wrong or
+flickers, two such copies lie in the same place: hide one, or import fewer parts. For the market street above, parts 01, 0A and 0C of Kalm were
+left out.
+
+**Colours.** The console did not use Blender's film look. *Use Game Colours* sets the scene's view transform to *Standard*.
+Levels are imported *Unlit*, because their light is baked into the vertex colours; models are imported *Lit*.
+
+### Options
+
+| Option | Meaning |
+|---|---|
+| Scale | Metres per game unit. The default 0.1 makes Vincent 1.8 m tall |
+| Detail Level | 0 is the finest |
+| Join Parts | One mesh, or one for every part in the file |
+| Merge Seams | Weld points that coincide and move alike |
+| Attachment Points | Empties where the game attaches weapons |
+| Root Motion | Off: animate in place |
+
+### Scripts
+
+```python
+import bpy
+bpy.ops.dirge.import_character(source="C:/games/dirge.iso", key="p000", names="h_wk,h_rn")
+bpy.ops.dirge.import_animation(clip_source="SCENES", clips="ALL")   # for the active model
+bpy.ops.dirge.import_level(zone=128, parts="0,3")                   # empty parts = all
+```
+
+## Limits
+
+- Tested with the US release (SLUS-21419). Other releases may work, but have not been tried.
+- Names were given by looking at the models, because the game keeps them encrypted. Unclear ones only have a number.
+- Capes and fur follow the animated bones; the game's short cloth simulation is not reproduced.
+- Reflections are an approximation.
+- Collision, fog, lights, effects, sound and the placement of characters are not imported.
+
+## How it works
+
+[docs/FORMATS.md](docs/FORMATS.md) describes the file formats, how each part was checked, and what is still unknown.
+
+| Folder | Content |
+|---|---|
+| `dirge_cerberus/core` | Readers for the game's formats. Plain Python and numpy, no Blender |
+| `dirge_cerberus/build` | Turns the result into Blender data |
+| `dirge_cerberus/*.py` | Catalogue of the disc, operators and sidebar |
+| `tests` | Tests against your disc image |
+
+```
+python tests/test_disc.py game.iso
+blender -b --factory-startup --python-exit-code 1 -P tests/test_blender.py -- game.iso
+```
+
+## Credits
+
+The format notes of [dirge-of-cerberus-pc-port](https://github.com/HandsomeStrife/dirge-of-cerberus-pc-port) by Dan (MIT license) made this
+possible. Further sources are listed in [docs/FORMATS.md](docs/FORMATS.md#sources).
+
+License: GPL-3.0-or-later. *Dirge of Cerberus: Final Fantasy VII* belongs to Square Enix, and so do the models and levels shown in
+`docs/images`; the GPL does not cover those pictures. This is an unofficial fan project; use it with a copy that you own.

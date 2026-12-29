@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Images and node materials."""
+import bpy
+
+SOURCE = "dirge_source"            # custom property that ties data to the file it came from
+
+
+def image(decoded, source, name):
+    """Blender image of a decoded texture; an image already made from ``source`` is reused."""
+    for im in bpy.data.images:
+        if im.get(SOURCE) == source and tuple(im.size) == decoded.size:
+            return im
+    width, height = decoded.size
+    im = bpy.data.images.new(name, width, height, alpha=True)
+    im.alpha_mode = "CHANNEL_PACKED"                      # alpha never changes the colour
+    im.pixels.foreach_set(decoded.rgba_float().ravel())
+    im.update()
+    im.pack()
+    im[SOURCE] = source
+    return im
+
+
+class _Tree:
+    """Small helper that lays nodes out from left to right."""
+
+    def __init__(self, material):
+        self.tree = material.node_tree
+        self.tree.nodes.clear()
+
+    def add(self, kind, x, y, **values):
+        node = self.tree.nodes.new(kind)
+        node.location = x, y
+        for key, value in values.items():
+            setattr(node, key, value)
+        return node
+
+    def link(self, a, b):
+        self.tree.links.new(a, b)
+
+    def math(self, operation, a, b, x, y, clamp=False):
+        node = self.add("ShaderNodeMath", x, y, operation=operation, use_clamp=clamp)
+        for socket, value in zip(node.inputs, (a, b)):
+            if isinstance(value, (int, float)):
+                socket.default_value = value
+            else:
+                self.link(value, socket)
+        return node.outputs[0]
+
+    def mix(self, mode, factor, a, b, x, y):
+        node = self.add("ShaderNodeMix", x, y, data_type="RGBA", blend_type=mode, clamp_result=False)
+        inputs = {s.identifier: s for s in node.inputs}
+        pairs = (("Factor_Float", factor), ("A_Color", a), ("B_Color", b))
+        for key, value in pairs:
+            if hasattr(value, "is_linked"):
+                self.link(value, inputs[key])
+            else:
+                inputs[key].default_value = value
+        return next(s for s in node.outputs if s.identifier == "Result_Color"), node
+
+
+MATCAP = "Dirge reflection"
+
+
+def _matcap_group():
+    """Texture coordinates of a sphere reflection, from the normal as seen by the camera."""
+    group = bpy.data.node_groups.get(MATCAP)
+    if group:
+        return group
+    group = bpy.data.node_groups.new(MATCAP, "ShaderNodeTree")
+    group.interface.new_socket("Vector", in_out="OUTPUT", socket_type="NodeSocketVector")
+    nodes, links = group.nodes, group.links
+    geometry = nodes.new("ShaderNodeNewGeometry")
+    turn = nodes.new("ShaderNodeVectorTransform")
+    turn.vector_type, turn.convert_from, turn.convert_to = "NORMAL", "WORLD", "CAMERA"
+    scale = nodes.new("ShaderNodeVectorMath")
+    scale.operation = "MULTIPLY_ADD"
+    scale.inputs[1].default_value = 0.49, 0.49, 0.0
+    scale.inputs[2].default_value = 0.5, 0.5, 0.0
+    out = nodes.new("NodeGroupOutput")
+    for i, node in enumerate((geometry, turn, scale, out)):
+        node.location = 200 * i, 0
+    links.new(geometry.outputs["Normal"], turn.inputs[0])
+    links.new(turn.outputs[0], scale.inputs[0])
+    links.new(scale.outputs[0], out.inputs[0])
+    return group
+
+
+def build(name, texture, blend="OPAQUE", shading="LIT", second=None, reflection=None,
+          two_sided=True, vertex_colour=True, scroll=False):
+    """Material that multiplies the texture with the vertex colours like the console did.
+
+    blend: OPAQUE, ALPHA, ADD or SUBTRACT. shading: LIT (Principled) or UNLIT (emission).
+    second: picture to fade to with the "Crossfade" value. scroll: add a "Scroll" mapping."""
+    material = bpy.data.materials.new(name)
+    if material.node_tree is None:
+        material.use_nodes = True
+    material.use_backface_culling = not two_sided
+    material.surface_render_method = "BLENDED" if blend in ("ADD", "SUBTRACT") else "DITHERED"
+    t = _Tree(material)
+
+    vector = None
+    if scroll:
+        coordinates = t.add("ShaderNodeUVMap", -1300, 0, uv_map="UVMap")
+        mapping = t.add("ShaderNodeMapping", -1120, 0, name="Scroll", label="Scroll")
+        t.link(coordinates.outputs[0], mapping.inputs["Vector"])
+        vector = mapping.outputs[0]
+
+    def sample(picture, x, y, uv):
+        node = t.add("ShaderNodeTexImage", x, y, image=picture, width=240)
+        if uv is not None:
+            t.link(uv, node.inputs[0])
+        return node
+
+    colour, alpha = (1.0, 1.0, 1.0, 1.0), 1.0
+    if texture is not None:
+        node = sample(texture, -900, 0, vector)
+        colour, alpha = node.outputs["Color"], node.outputs["Alpha"]
+        t.tree.nodes.active = node
+        if second is not None:
+            other = sample(second, -900, -300, vector)
+            fade = t.add("ShaderNodeValue", -900, 160, name="Crossfade", label="Crossfade")
+            fade.outputs[0].default_value = 0.0
+            colour, _n = t.mix("MIX", fade.outputs[0], colour, other.outputs["Color"], -620, 100)
+            keep = t.math("SUBTRACT", 1.0, fade.outputs[0], -620, -140)
+            alpha = t.math("ADD", t.math("MULTIPLY", alpha, keep, -460, -140),
+                           t.math("MULTIPLY", other.outputs["Alpha"], fade.outputs[0], -460, -320), -300, -200)
+    if vertex_colour:
+        attribute = t.add("ShaderNodeVertexColor", -620, -480, layer_name="Color")
+        colour, _n = t.mix("MULTIPLY", 1.0, colour, attribute.outputs["Color"], -300, 60)
+        alpha = t.math("MULTIPLY", alpha, attribute.outputs["Alpha"], -120, -200, clamp=True)
+    if reflection is not None:
+        group = t.add("ShaderNodeGroup", -1120, 420, node_tree=_matcap_group())
+        shine = sample(reflection, -900, 480, group.outputs[0])
+        colour, node = t.mix("ADD", shine.outputs["Alpha"], colour, shine.outputs["Color"], -120, 160)
+        node.label = "Reflection"
+
+    def put(value, socket):
+        if hasattr(value, "is_linked"):
+            t.link(value, socket)
+        else:
+            socket.default_value = value
+
+    out = t.add("ShaderNodeOutputMaterial", 760, 0)
+    if blend == "SUBTRACT":                                # darkens what is behind it
+        amount, _n = t.mix("MIX", alpha, (0.0, 0.0, 0.0, 1.0), colour, 60, 0)
+        invert = t.add("ShaderNodeInvert", 260, 0)
+        t.link(amount, invert.inputs["Color"])
+        surface = t.add("ShaderNodeBsdfTransparent", 440, 0)
+        t.link(invert.outputs[0], surface.inputs[0])
+        surface = surface.outputs[0]
+    elif blend == "ADD" or shading == "UNLIT":
+        emission = t.add("ShaderNodeEmission", 260, 0)
+        put(colour, emission.inputs["Color"])
+        surface = emission.outputs[0]
+        if blend != "OPAQUE":
+            clear = t.add("ShaderNodeBsdfTransparent", 260, 140)
+            if blend == "ADD":
+                put(alpha, emission.inputs["Strength"])
+                join = t.add("ShaderNodeAddShader", 500, 0)
+                t.link(clear.outputs[0], join.inputs[0])
+                t.link(surface, join.inputs[1])
+            else:
+                join = t.add("ShaderNodeMixShader", 500, 0)
+                put(alpha, join.inputs[0])
+                t.link(clear.outputs[0], join.inputs[1])
+                t.link(surface, join.inputs[2])
+            surface = join.outputs[0]
+    else:
+        shader = t.add("ShaderNodeBsdfPrincipled", 260, 0)
+        put(colour, shader.inputs["Base Color"])
+        shader.inputs["Roughness"].default_value = 0.8
+        shader.inputs["Specular IOR Level"].default_value = 0.1
+        if blend != "OPAQUE":
+            put(alpha, shader.inputs["Alpha"])
+        surface = shader.outputs[0]
+    t.link(surface, out.inputs["Surface"])
+    return material

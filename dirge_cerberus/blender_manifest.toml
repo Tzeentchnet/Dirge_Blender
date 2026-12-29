@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+
+id = "dirge_cerberus"
+version = "1.0.1"
+name = "Dirge of Cerberus Importer"
+tagline = "Import models, animations and levels from the game disc"
+maintainer = "Dirge_Blender contributors"
+type = "add-on"
+
+tags = ["Import-Export"]
+blender_version_min = "5.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Read the disc image that you choose"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "/.git/", "*.pyc"]

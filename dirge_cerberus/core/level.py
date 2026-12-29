@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Level geometry (``bmd`` chunks) and level animation (``anm.kfd`` files)."""
+import struct
+
+import numpy as np
+
+from . import container, vif
+
+MAGIC = b"BMD\0"
+POSITION_SCALE = 1.0 / 16.0
+UV_SCALE = 1.0 / 4096.0
+PACKET = b"\x04\x04\x00\x01"           # STCYCL CL 4, WL 4: starts every drawing packet
+
+OPAQUE, ALPHA, ADD, SUBTRACT = "OPAQUE", "ALPHA", "ADD", "SUBTRACT"
+FLAG_TWO_SIDED, FLAG_BLENDED, FLAG_CROSSFADE = 0x01, 0x02, 0x100
+ALWAYS = 0x80                          # visibility groups from here on are never hidden
+
+
+class LevelError(Exception):
+    pass
+
+
+class Chain:
+    """A run of triangles and quads with one material.
+
+    Faces wind counter-clockwise seen from their visible side (the game itself draws the
+    clockwise side). ``quads`` start on the diagonal the game splits them along."""
+    __slots__ = ("offset", "slot", "second", "flags", "bucket", "alpha_ref", "extra_pass",
+                 "group", "environment", "two_sided", "positions", "uv", "colour",
+                 "triangles", "quads", "box")
+
+    @property
+    def blend(self):
+        if not self.flags & FLAG_BLENDED:
+            return OPAQUE
+        return (ALPHA, ADD, SUBTRACT, ALPHA)[(self.flags & 0xC) >> 2]
+
+    @property
+    def crossfade(self):
+        """True when the chain fades between its two textures (level animation drives it)."""
+        return bool(self.flags & FLAG_CROSSFADE)
+
+
+class Node:
+    """A movable piece of a level. ``matrix`` (4x4, column vectors) places its chains."""
+    __slots__ = ("index", "matrix", "group", "chains")
+
+
+class Level:
+    __slots__ = ("version", "textures", "static", "nodes", "problems")
+
+
+def _chain(buf, base, offset, problems):
+    at = base + offset
+    if at + 0xB0 > len(buf) or struct.unpack_from("<I", buf, at + 0xA4)[0] != offset:
+        problems.append("bad draw object at %#x" % offset)
+        return None
+    c = Chain()
+    c.offset = offset
+    c.flags, c.environment, c.bucket = struct.unpack_from("<HBB", buf, at + 0x94)
+    c.slot = struct.unpack_from("<h", buf, at + 0x98)[0]
+    c.alpha_ref, c.extra_pass, c.group, c.second = buf[at + 0xA8:at + 0xAC]
+    c.two_sided = bool(c.flags & FLAG_TWO_SIDED)
+    c.box = np.frombuffer(buf, "<f4", 36, at).reshape(9, 4)[:, :3].astype(float)
+
+    positions, uvs, colours, tris, quads = [], [], [], [], []
+    used, p = 0, at + 0xB0
+    while buf[p:p + 4] == PACKET:
+        listed, mode, row, sided = False, 0, np.zeros(4, int), 0
+        pos = uv = col = floats = None
+        stop = None
+        for cmd, u in vif.walk(buf, p, len(buf), dma_tags=False):
+            if cmd == vif.STMOD:
+                mode = u & 3
+            elif cmd == vif.STROW:
+                row = u.astype(np.int64)
+            elif cmd == vif.MSCNT:
+                stop = True
+                break
+            elif cmd >= 0x60:
+                if u.components == 4 and u.bits == 32 and u.address == 0:
+                    sided = u.data[0, 3:4].view("<u4")[0] & 0xFFFF
+                    listed = bool(u.data[1, 1:2].view("<u4")[0] & 0x8000)
+                elif u.components == 3:
+                    floats = u.data                      # large pieces use 32-bit integers
+                    pos = (u.data if u.bits == 16 else u.data.view("<i4")).astype(np.int64)
+                    if mode == 2:                        # each value adds to the previous one
+                        pos = np.cumsum(pos, 0) + row[:3]
+                    elif mode == 1:
+                        pos = pos + row[:3]
+                elif u.components == 4 and u.bits == 8:
+                    col = u.data.view(np.uint8)
+                elif u.components == 2:
+                    uv = u.data
+                    if u.bits == 32:                     # early format: all plain floats
+                        uv, pos = uv / UV_SCALE, floats / POSITION_SCALE
+        if not stop:
+            problems.append("packet at %#x does not end" % (p - base))
+            break
+        p = _after_mscnt(buf, p)
+        if pos is None or uv is None or col is None or not len(pos) == len(uv) == len(col):
+            problems.append("incomplete packet in chain %#x" % offset)
+            continue
+        n = len(pos)
+        positions.append(pos)
+        uvs.append(uv)
+        colours.append(col)
+        c.two_sided |= bool(sided & 0x20)
+        if listed:
+            tris.append(np.arange(n - n % 3).reshape(-1, 3)[:, ::-1] + used)
+            left = n % 3
+        else:
+            first = np.arange(0, n - n % 4, 4)[:, None]
+            quads.append(first + np.array([2, 3, 1, 0]) + used)
+            left = n % 4
+            if left == 3:
+                tris.append(np.array([[n - 1, n - 2, n - 3]]) + used)
+                left = 0
+        if left:
+            problems.append("%d stray vertices in chain %#x" % (left, offset))
+        used += n
+    c.positions = np.concatenate(positions) * POSITION_SCALE if positions else np.zeros((0, 3))
+    c.uv = np.concatenate(uvs) * UV_SCALE if uvs else np.zeros((0, 2))
+    c.colour = np.concatenate(colours) / 128.0 if colours else np.zeros((0, 4))
+    c.triangles = np.concatenate(tris) if tris else np.zeros((0, 3), int)
+    c.quads = np.concatenate(quads) if quads else np.zeros((0, 4), int)
+    return c
+
+
+def _after_mscnt(buf, start):
+    """Offset behind the MSCNT that ends the packet at ``start``."""
+    p = start
+    while True:
+        word = struct.unpack_from("<I", buf, p)[0]
+        cmd, num = (word >> 24) & 0x7F, (word >> 16) & 0xFF
+        if cmd == vif.MSCNT:
+            return p + 4
+        if cmd >= 0x60:
+            bits = ((cmd >> 2 & 3) + 1) * (32, 16, 8, 16)[cmd & 3]
+            p += 4 + ((num or 256) * bits // 8 + 3 & ~3)
+        elif cmd == vif.STMASK:
+            p += 8
+        elif cmd in (vif.STROW, vif.STCOL):
+            p += 20
+        else:
+            p += 4
+
+
+def _tree(buf, base, root, problems):
+    """Draw objects of the static box tree, each once, in tree order."""
+    out, seen, todo = [], set(), [root]
+    while todo:
+        off = todo.pop()
+        if not off or off in seen or base + off + 0xB0 > len(buf):
+            continue
+        seen.add(off)
+        count = struct.unpack_from("<I", buf, base + off + 0xA0)[0]
+        if base + off + 0xB0 + 16 * count > len(buf):
+            problems.append("bad box tree node at %#x" % off)
+            continue
+        out += [struct.unpack_from("<I", buf, base + off + 0xB0 + 16 * i)[0] for i in range(count)]
+        todo += reversed(struct.unpack_from("<8I", buf, base + off + 0x80))
+    return list(dict.fromkeys(out))
+
+
+def load(buf):
+    """Decode the level model of a ``model.rfd`` container."""
+    chunk = next((c for c in container.parse(buf) if c.ext == "bmd"), None)
+    if chunk is None or buf[chunk.payload:chunk.payload + 4] != MAGIC:
+        raise LevelError("no level model in this file")
+    base = chunk.payload
+    level = Level()
+    level.problems = []
+    level.version, node_count, _unused, texture_count, mesh_count = struct.unpack_from("<I4H", buf, base + 4)
+    textures, meshes, _occluders, nodes, root = struct.unpack_from("<5I", buf, base + 0x10)
+    level.textures = [e & 0xFF for e in struct.unpack_from("<%dI" % texture_count, buf, base + textures)]
+    level.static = []
+    for off in _tree(buf, base, root, level.problems) if len(buf) > base + root else []:
+        c = _chain(buf, base, off, level.problems)
+        if c is not None:
+            level.static.append(c)
+    level.nodes = []
+    for i in range(node_count):
+        at = base + struct.unpack_from("<I", buf, base + nodes + 4 * i)[0]
+        node = Node()
+        node.index = i
+        node.matrix = np.frombuffer(buf, "<f4", 16, at).reshape(4, 4).astype(float).T
+        node.matrix[3] = 0.0, 0.0, 0.0, 1.0
+        mesh, node.group = struct.unpack_from("<HxB", buf, at + 0xC4)
+        count = struct.unpack_from("<I", buf, at + 0xC8)[0]
+        node.chains = []
+        if mesh < mesh_count:
+            entry = base + struct.unpack_from("<I", buf, base + meshes + 4 * mesh)[0]
+            table = base + struct.unpack_from("<I", buf, entry + 8)[0]
+            for off in struct.unpack_from("<%dI" % count, buf, table):
+                c = _chain(buf, base, off, level.problems)
+                if c is not None:
+                    node.chains.append(c)
+        else:
+            level.problems.append("node %d names mesh %d" % (i, mesh))
+        level.nodes.append(node)
+    return level
+
+
+# -- animation ----------------------------------------------------------------
+
+class Track:
+    """Curves that drive one node: each is an array [key, (time, value, in, out)] or None.
+
+    ``position`` is in tenths of a unit and ``rotation`` in degrees, both with Y and Z the
+    other way round than the geometry; ``u``/``v`` scroll the texture, ``blend`` (percent)
+    fades between two textures."""
+    __slots__ = ("node", "position", "rotation", "u", "v", "blend")
+
+    @property
+    def moves(self):
+        return any(c is not None for c in self.position + self.rotation)
+
+
+class LevelAnimation:
+    __slots__ = ("index", "autoplay", "loop", "held", "tracks")
+
+    @property
+    def length(self):
+        curves = [c for t in self.tracks for c in t.position + t.rotation + [t.u, t.v, t.blend]]
+        return max((float(c[-1, 0]) for c in curves if c is not None and len(c)), default=0.0)
+
+
+def load_animations(buf):
+    """Animations of an ``anm.kfd`` file. Times are frames at 30 per second."""
+    out = []
+    if len(buf) < 4:
+        return out
+    count = struct.unpack_from("<I", buf, 0)[0]
+    if 4 + 4 * count > len(buf):
+        raise LevelError("not a level animation file")
+    for i, at in enumerate(struct.unpack_from("<%dI" % count, buf, 4)):
+        tracks, flags, _x, held = struct.unpack_from("<4h", buf, at)
+        track_table, curve_table = struct.unpack_from("<2I", buf, at + 8)
+
+        def curve(number):
+            if number < 0:
+                return None
+            c = struct.unpack_from("<I", buf, curve_table + 4 * number)[0]
+            keys = struct.unpack_from("<H", buf, c)[0]
+            return np.frombuffer(buf, "<f4", 4 * keys, c + 4).reshape(-1, 4).astype(float) if keys else None
+
+        a = LevelAnimation()
+        a.index, a.autoplay, a.loop, a.held, a.tracks = i, bool(flags & 1), not flags & 2, bool(held), []
+        for j in range(tracks):
+            e = struct.unpack_from("<I", buf, track_table + 4 * j)[0]
+            t = Track()
+            t.node = struct.unpack_from("<h", buf, e + 0x10)[0]
+            c = struct.unpack_from("<12h", buf, e + 0x14)
+            t.position, t.rotation = [curve(n) for n in c[0:3]], [curve(n) for n in c[3:6]]
+            t.u, t.v, t.blend = curve(c[9]), curve(c[10]), curve(c[11])
+            if t.node >= 0:
+                a.tracks.append(t)
+        out.append(a)
+    return out
