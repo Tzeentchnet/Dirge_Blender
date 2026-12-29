@@ -86,9 +86,17 @@ The expression is one number on the armature data, `dirge_expression`, with an a
 switch the body to another clip, and the keys can be moved in the Dope Sheet and work without the add-on. Which expressions there are
 depends on the character: many can only close their eyes.
 
-Shelke's cutscene model, `n013`, has bones in its face instead of pictures. Its expressions are poses taken from cutscenes: neutral, smile,
-grin, smile with eyes closed, sad, angry, glare, shout, cry out, pained, surprised and eyes closed. The panel works the same way, with these
-differences:
+Some cutscene models have bones in their faces instead of pictures. For three characters there are ready-made expressions, which are poses taken
+from cutscenes. All have neutral, smile, sad, angry, shout, cry out, pained, surprised and eyes closed, and some have more:
+
+| Model | Also |
+|---|---|
+| Shelke, `n013` | grin, smile with eyes closed, glare |
+| Vincent, `p005` and `p014` | smile with eyes closed, glare |
+| Vincent as a Turk, `p009` | glare |
+| Yuffie, `n002` | grin, smile with eyes closed, wink, worried, pout, shocked |
+
+The panel works the same way, with these differences:
 
 - An expression fades in and is complete at its key. *Blend* sets how many frames that takes.
 - *Automatic* is the face of the clip that the body plays. The eyes always follow the clip, so they keep looking where they should.
@@ -96,8 +104,8 @@ differences:
 - *Sliders* has one slider for each expression, for half a smile or a mixture. They are custom properties of the armature data, such as
   `face_smile`, and can be keyed like any other.
 
-For the faces of whole scenes, choose *Cutscenes* above the list of animations and import clips whose names contain `sk`. The pictures in the
-gallery are from `cr612sk`, `wrc12sk`, `dg602sk` and `md502sk`.
+For the faces of whole scenes, choose *Cutscenes* above the list of animations and import clips whose names contain `sk` for Shelke,
+`vn` for Vincent or `yf` for Yuffie. The pictures of Shelke in the gallery are from `cr612sk`, `wrc12sk`, `dg602sk` and `md502sk`.
 
 **Levels.** Choose a zone and its parts. Moving pieces that a script starts in the game, such as doors, get a muted NLA track: unmute it to
 play the movement. Objects named `..._group` + number are pieces that the game shows only at certain times.
@@ -139,7 +147,7 @@ bpy.ops.dirge.import_level(zone=128, parts="0,3")                   # empty part
 - Capes and fur follow the animated bones. *Bake Cloth Simulation* adds the game's short cloth movement at the start of a clip as shape keys, which follow whichever action the armature plays. With *Merge Seams*, both sides of a cape move as one. The movement that starts when the character turns is not baked. The vertex group `dirge_cloth_pin` marks the fixed points, for use with Blender's own cloth.
 - Reflections are an approximation (exact SMD env-map UV math is still open).
 - *Texture Animations* (`texanm.tad`) bring blinks and expressions, which are pictures of the eyes. The game waits for a random time between blinks; the import always waits for the average. Which expression a cutscene shows at what time is not imported. The names of the expressions were given by looking at them.
-- Other cutscene models have faces with bones too, but only Shelke's (`n013`) has ready-made expressions so far. The others move their faces with the clips of their scenes.
+- Other cutscene models have faces with bones too, but only those of Shelke, Vincent and Yuffie have ready-made expressions so far. The others move their faces with the clips of their scenes.
 - Collision/walk meshes (`cid`), area-streaming boxes (`eib`), BMD occluder quads, environment light/fog metadata, and stage placements (`06ZZ0001`) can be imported via the Levels panel or `bpy.ops.dirge.import_collision` / `bpy.ops.dirge.import_stage`.
 - Effects, sound playback, and `mod` v0x12+ trailer events are not imported.
 

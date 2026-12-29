@@ -329,51 +329,68 @@ class Characters(Case):
                 at = np.s_[eye.dy:eye.dy + eye.height, eye.dx:eye.dx + eye.width]
                 self.assertGreater(np.abs(tiles[numbers[label] - 1][at] - tiles[0][at]).max(), 0.02, label)
 
-    def head(self, armature, clip=None, frame=0):
+    def head(self, armature, head, clip=None, frame=0):
         """Matrices of the bones against the head, now in Blender or in a frame of a clip of the game."""
         if clip is None:
             pose = armature.evaluated_get(bpy.context.evaluated_depsgraph_get()).pose.bones
             world = [np.array(pose[character.bone_name(i)].matrix) for i in range(len(pose))]
         else:
-            bones = skeleton.load(session.current().model(session.current().character("n013")))
+            bones = skeleton.load(session.current().model(session.current().character(armature[character.CHARACTER])))
             world = []
             for i, m in enumerate(bones.compose(*clip.pose(frame, bones))):
                 world.append(np.eye(4))
                 world[i][:3, :3] = common.AXES @ m[:3, :3] @ character._BONE_AXES[armature[character.AXIS][i]]
                 world[i][:3, 3] = common.points(m[None, :3, 3], armature[character.SCALE])[0]
-        return np.array([np.linalg.inv(world[7]) @ m for m in world])
+        return np.array([np.linalg.inv(world[head]) @ m for m in world])
+
+    #         head, eyes, and a moment of a scene that is none of the expressions
+    FACES = {"p005": (5, (17, 18), 0x0C2DA42A, "tr322vn", 966), "p014": (5, (17, 18), 0x0C2DA42A, "tr322vn", 966),
+             "p009": (32, (43, 44), 0x0C460406, "md403vn", 606), "n002": (5, (49, 50), 0x0C3F240E, "zm605yf", 240),
+             "n013": (7, (31, 32), 0x0C2DA406, "tr703sk", 530)}
 
     def test_face_poses(self):
         """Every expression is the one of its clip; the eyes and the body stay with the clip that plays."""
-        catalog, face = session.current(), faces.FACES["n013"]
-        bpy.ops.dirge.import_character(key="n013")
+        self.assertEqual(set(self.FACES), set(faces.FACES))
+        for key, moment in self.FACES.items():
+            with self.subTest(key):
+                self.face_poses(key, *moment)
+
+    def face_poses(self, key, head, eyes, code, name, frame):
+        catalog, face = session.current(), faces.FACES[key]
+        bpy.ops.dirge.import_character(key=key)
         armature, scene = bpy.context.active_object, bpy.context.scene
-        choices = face_rig.choices(armature)
+        choices, posed = face_rig.choices(armature), list(face.bones)
         self.assertEqual([c[1] for c in choices], ["Automatic"] + [p.label for p in face.poses])
-        self.assertEqual(len(face.poses), 12)
-        self.assertFalse({31, 32} & set(face.bones), "the eyes")
-        bpy.ops.dirge.import_animation(clip_source="SCENES", names="tr703sk")
-        playing = catalog.clip(0x0C2DA406, "tr703sk")
-        scene.frame_set(1 + 530)
-        body = self.head(armature, playing, 530)
-        np.testing.assert_allclose(self.head(armature), body, atol=2e-3)
-        others = [i for i in range(len(armature.data.bones)) if i not in face.bones]
-        for pose, (name, label, _description, _property) in zip(face.poses, choices[1:]):
+        self.assertEqual(len({p.name for p in face.poses}), len(face.poses))
+        self.assertGreaterEqual(len(face.poses), 10)
+        root = armature.data.bones[character.bone_name(eyes[0])].parent
+        below = {i for i, b in enumerate(armature.data.bones) if root in b.parent_recursive}
+        self.assertEqual(set(posed), below - set(eyes), "all of the face but the eyes")
+        bpy.ops.dirge.import_animation(clip_source="SCENES", names=name)
+        scene.frame_set(1 + frame)
+        body = self.head(armature, head, catalog.clip(code, name), frame)
+        np.testing.assert_allclose(self.head(armature, head), body, atol=2e-3)
+        others, seen = [i for i in range(len(armature.data.bones)) if i not in posed], {"the clip": body}
+        for pose, (_name, label, _description, _property) in zip(face.poses, choices[1:]):
             self.assertEqual(bpy.ops.dirge.key_expression(name=label, insert=False), {"FINISHED"})
-            got, clip = self.head(armature), catalog.clip(pose.code, pose.clip)
-            expected = self.head(armature, clip, pose.frame)[list(face.bones)]
-            np.testing.assert_allclose(got[list(face.bones)], expected, atol=2e-3, err_msg=label)
+            got = self.head(armature, head)
+            expected = self.head(armature, head, catalog.clip(pose.code, pose.clip), pose.frame)
+            np.testing.assert_allclose(got[posed], expected[posed], atol=2e-3, err_msg=label)
             np.testing.assert_allclose(got[others], body[others], atol=2e-3, err_msg=label)
-            self.assertGreater(np.abs(got - body).max(), 0.05, label)
-        lids = list(face.blink.bones)
+            for other, matrices in seen.items():
+                self.assertGreater(np.abs(got - matrices).max(), 0.05, (label, other))
+            seen[label] = got
+        lids, place = list(face.blink.bones), [np.array(b.head_local) for b in armature.data.bones]
+        near = sorted(posed, key=lambda b: min(np.linalg.norm(place[b] - place[eye]) for eye in eyes))
+        self.assertEqual(sorted(lids), sorted(near[:4]), "the two lids of each eye")
         armature.data["face_blink"] = 1.0                  # over the last expression
         armature.data.update_tag()
-        blinking = self.head(armature)
-        shut = self.head(armature, catalog.clip(face.blink.code, face.blink.clip), face.blink.frame)
+        blinking = self.head(armature, head)
+        shut = self.head(armature, head, catalog.clip(face.blink.code, face.blink.clip), face.blink.frame)
         np.testing.assert_allclose(blinking[lids], shut[lids], atol=2e-3)
         armature.data["face_blink"] = 0.0
         bpy.ops.dirge.key_expression(name="auto", insert=False)
-        np.testing.assert_allclose(self.head(armature), body, atol=2e-3)
+        np.testing.assert_allclose(self.head(armature, head), body, atol=2e-3)
         self.assertIsNone(armature.data.animation_data)
 
     def sliders(self, armature, frames):
