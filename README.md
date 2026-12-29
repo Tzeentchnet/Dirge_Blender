@@ -52,13 +52,14 @@ The same for Vincent and Yuffie
 
 ## Install
 
-1. Build the zip, or use the one in `dist/` if you have it:
-
-   ```
-   blender --command extension build --source-dir dirge_cerberus --output-dir dist
-   ```
-
+1. Download the zip from the [latest release](https://github.com/Tzeentchnet/Dirge_Blender/releases/latest). Don't unzip it.
 2. In Blender: *Edit > Preferences > Get Extensions*, the arrow menu at the top right, *Install from Disk...*, and choose the zip.
+
+To build the zip from the source instead:
+
+```
+blender --command extension build --source-dir dirge_cerberus --output-dir dist
+```
 
 ## Use
 
