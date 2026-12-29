@@ -115,6 +115,27 @@ class TestTad(unittest.TestCase):
         np.testing.assert_array_equal(frames[0][1, 1], [0, 0, 255, 0x80])
         np.testing.assert_array_equal(frames[0][0, 0], [10, 10, 10, 0x80])
 
+    def test_multi_anim_compositing_and_atlas(self):
+        dst = np.full((4, 4, 4), [10, 10, 10, 0x80], np.uint8)
+        src0 = np.full((2, 2, 4), [255, 0, 0, 0x80], np.uint8)
+        src1 = np.full((2, 2, 4), [0, 255, 0, 0x80], np.uint8)
+        a0 = tad.TexAnim("@_eye", 0, 1, 0, 0, 2, 2, 10, 0, 0, [tad.TexAnimKey(0, 0, 5)])
+        a1 = tad.TexAnim("eye_clo", 2, 1, 1, 1, 2, 2, 10, 0, 0,
+                         [tad.TexAnimKey(0, 0, 4), tad.TexAnimKey(0, 0, 8)])
+        srcs = {(0, 1): src0, (2, 1): src1}
+        # Overlapping active animations: a1 draws after a0 and wins at (1, 1)
+        comp = tad.compose_state([a0, a1], dst, srcs, ((0, 0), (1, 0)))
+        np.testing.assert_array_equal(comp[0, 0], [255, 0, 0, 0x80])
+        np.testing.assert_array_equal(comp[1, 1], [0, 255, 0, 0x80])
+        np.testing.assert_array_equal(comp[3, 3], [10, 10, 10, 0x80])
+        # Multi-atlas: tile 0 is base, then each animation's keys get dedicated tiles
+        frames, tile_maps = tad.build_multi_atlas([a0, a1], dst, srcs)
+        self.assertEqual(len(frames), 4)
+        self.assertEqual(tile_maps, [[1], [2, 3]])
+        np.testing.assert_array_equal(frames[0], dst)
+        np.testing.assert_array_equal(frames[1][0, 0], [255, 0, 0, 0x80])
+        np.testing.assert_array_equal(frames[2][1, 1], [0, 255, 0, 0x80])
+
 
 class TestTextureEnhancements(unittest.TestCase):
     def test_raw_alpha_and_mips(self):
@@ -199,6 +220,22 @@ class TestCloth(unittest.TestCase):
         clip.cloth_flag = 0
         self.assertIsNone(cloth.clip_offsets(part, bones, clip))
 
+    def test_smd_v3_skips_cloth_header(self):
+        # SM2 v3 (e.g. w003) stores non-cloth bytes at +0x0C..+0x11 (e.g. 0xffb8 at +0x10).
+        buf = bytearray(0x60)
+        buf[0:4] = b"SM2\0"
+        buf[4] = 3
+        struct.pack_into("<H", buf, 0x0A, 0)       # 0 draw groups
+        struct.pack_into("<3h", buf, 0x0C, 5, 10, -72)
+        struct.pack_into("<h", buf, 0x12, 0)
+        struct.pack_into("<I", buf, 0x20, 0x40)
+        struct.pack_into("<I", buf, 0x24, 0x10)
+        rfd = _make_rfd("w003", [("w003_S01", "smd", bytes(buf))])
+        m = smd.load(rfd, types.SimpleNamespace(world=np.eye(4)[None]), variant=0)[0]
+        self.assertEqual(m.version, 3)
+        self.assertFalse(m.cloth)
+        self.assertEqual(m.cloth_groups, [])
+
 
 class TestMotionClothHeader(unittest.TestCase):
     def test_cloth_window_fields(self):
@@ -269,6 +306,16 @@ class TestLevelEnhancements(unittest.TestCase):
         self.assertEqual(ch.sort_bucket, 0x17)
         ch.bucket = 5
         self.assertEqual(ch.sort_bucket, 5)
+
+    def test_after_mscnt_mpg_direct_v45(self):
+        # Build packet: MPG (2 qw = 16B) + DIRECT (1 qw = 16B) + V4-5 (2 elems = 4B) + MSCNT
+        pkt = bytearray()
+        pkt += struct.pack("<I", (0x4A << 24) | (2 << 16)) + b"\x00" * 16
+        pkt += struct.pack("<I", (0x50 << 24) | 1) + b"\x00" * 16
+        pkt += struct.pack("<I", (0x6F << 24) | (2 << 16)) + b"\x00" * 4
+        end_off = len(pkt) + 4
+        pkt += struct.pack("<I", 0x17 << 24)
+        self.assertEqual(level._after_mscnt(bytes(pkt), 0), end_off)
 
 
 class TestCollision(unittest.TestCase):
@@ -348,6 +395,38 @@ class TestCollision(unittest.TestCase):
         np.testing.assert_allclose(v1, [11.0, 0.0, 0.0])
         self.assertEqual(len(eib), 1)
         self.assertEqual(eib[0].chunks, (2, 3))
+
+    def test_light_grid_tag3(self):
+        # v19 CID with payload+0x98 light grid: 1 cell referencing 2 lights (point + spot)
+        buf = bytearray(0x300)
+        struct.pack_into("<I", buf, 4, 19)
+        struct.pack_into("<i", buf, 0x98, 2)
+        struct.pack_into("<I", buf, 0xA8, 0x100)  # grid offset
+        # Grid header @0x100: cell_size=10, x0=-5, z0=-5, nx=1, nz=1, cell[0]=0x120
+        struct.pack_into("<3f2hI", buf, 0x100, 10.0, -5.0, -5.0, 1, 1, 0x120)
+        # Cell list @0x120: count=2, 12B pad, recs @0x180 and @0x1F0 (duplicate ref test)
+        struct.pack_into("<i12x3I", buf, 0x120, 3, 0x180, 0x1F0, 0x180)
+        # Point light @0x180
+        struct.pack_into("<I", buf, 0x180, 3)
+        struct.pack_into("<3fi4f3ff", buf, 0x180 + 0x40,
+                         1.0, -2.0, 3.0, 1, 0.0, 0.0, 1.0, 1.0, 0.5, 0.6, 0.7, 4.0)
+        # Spot light @0x1F0
+        struct.pack_into("<I", buf, 0x1F0, 3)
+        struct.pack_into("<3fi4f3ff", buf, 0x1F0 + 0x40,
+                         4.0, -5.0, 6.0, 2, 0.0, 1.0, 0.0, 0.7, 1.0, 0.2, 0.1, 9.0)
+        rfd = _make_rfd("mapid", [("z", "cid", bytes(buf))])
+        cid, _eib = collision.load(rfd)
+        self.assertEqual(len(cid.triangles), 0)
+        self.assertIsNotNone(cid.light_grid)
+        self.assertEqual(len(cid.light_grid.lights), 2)
+        self.assertEqual(cid.light_grid.cells, [[0, 1, 0]])
+        l0, l1 = cid.light_grid.lights
+        self.assertFalse(l0.is_spot)
+        self.assertEqual(l0.position, (1.0, -2.0, 3.0))
+        self.assertAlmostEqual(l0.intensity, 4.0)
+        self.assertTrue(l1.is_spot)
+        self.assertAlmostEqual(l1.spot_cos, 0.7, places=5)
+        self.assertEqual(l1.spot_dir, (0.0, 1.0, 0.0))
 
 
 class TestStage(unittest.TestCase):

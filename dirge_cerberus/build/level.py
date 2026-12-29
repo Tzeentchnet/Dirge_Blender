@@ -43,15 +43,16 @@ class Builder:
         """What makes two chains look alike."""
         first = level.textures[chain.slot] if 0 <= chain.slot < len(level.textures) else None
         second = None
-        if chain.crossfade and chain.second < len(level.textures):
+        if (chain.crossfade or chain.extra_pass == 2) and chain.second < len(level.textures):
             second = level.textures[chain.second]
         aref = chain.alpha_ref if chain.blend == core.ALPHA else None
-        return first, second, chain.blend, chain.two_sided, aref
+        sort_bucket = chain.sort_bucket if chain.blend != core.OPAQUE else -1
+        return first, second, chain.blend, chain.two_sided, aref, sort_bucket, chain.extra_pass
 
     def _material(self, key, private=None):
         """Material for a key; ``private`` names one that an animation will drive."""
         if (key, private) not in self._materials:
-            first, second, blend, two_sided, aref = key
+            first, second, blend, two_sided, aref, sort_bucket, extra_pass = key
             name = "%s_%s" % (self.label, "%02x" % first if first is not None else "plain")
             if second is not None:
                 name += "_%02x" % second
@@ -59,17 +60,26 @@ class Builder:
                 name += "_" + blend.lower()
             if two_sided:
                 name += "_2s"
+            if extra_pass:
+                name += "_p2"
             if private:
                 name = "%s_%s" % (name, private)
             raw_alpha = blend == core.ADD
             alpha_scale = (255.0 / 128.0) if raw_alpha else 1.0
             alpha_ref = (aref / 128.0) if aref is not None else None
-            self._materials[key, private] = materials.build(
+            mat = materials.build(
                 name, self._image(first, raw_alpha=raw_alpha) if first is not None else None,
                 blend, self.options["shading"],
                 second=self._image(second, raw_alpha=raw_alpha) if second is not None else None,
                 two_sided=two_sided, scroll=private is not None,
                 alpha_scale=alpha_scale, alpha_ref=alpha_ref)
+            if sort_bucket >= 0:
+                mat["dirge_sort_bucket"] = int(sort_bucket)
+            if extra_pass:
+                mat["dirge_extra_pass"] = int(extra_pass)
+                if second is not None:
+                    mat["dirge_second_texture"] = int(second)
+            self._materials[key, private] = mat
         return self._materials[key, private]
 
     # -- geometry --------------------------------------------------------------

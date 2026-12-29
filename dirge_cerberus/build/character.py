@@ -184,22 +184,24 @@ def _part_sides(positions, faces):
     return np.concatenate([moved, positions[both] - shift[both]]), np.where(lower, copy[faces], faces), both
 
 
-def _attach_tad_action(material, anim, name):
+def _attach_tad_action(material, anim, name, tile_map=None):
     """Attach a stepped CONSTANT flipbook action driving ``nodes["TadFrame"]``.
 
-    Tile 0 is the untouched picture and tile k + 1 shows key k. The game waits for a random time
-    between two runs, with the untouched picture; the action always waits for the average."""
+    Tile 0 is the untouched picture; ``tile_map[k]`` (default ``k + 1``) shows key ``k``.
+    The game waits for a random time between two runs, with the untouched picture; the
+    action always waits for the average."""
     if not anim.keys:
         return
+    tiles = list(tile_map) if tile_map is not None else [i + 1 for i in range(len(anim.keys))]
     ends = [k.end_frame for k in anim.keys]
-    steps = {0: 1}
-    steps.update((end, i + 2) for i, end in enumerate(ends[:-1]))
-    steps.setdefault(ends[-1], 1)                          # past the last key, key 0 shows again
+    steps = {0: tiles[0]}
+    steps.update((end, tiles[i + 1]) for i, end in enumerate(ends[:-1]))
+    steps.setdefault(ends[-1], tiles[0])                   # past the last key, key 0 shows again
     steps = {tick: tile for tick, tile in steps.items() if tick < anim.frames}
     wait = (anim.wait_min + anim.wait_max) / 2 if anim.wait_max > 0 else 0
     if wait > 0:
         steps[anim.frames] = 0
-    steps[anim.frames + wait] = 1                          # the cycle ends where it began
+    steps[anim.frames + wait] = tiles[0]                   # the cycle ends where it began
     steps = sorted(steps.items())
     tree = material.node_tree
     action, slot, bag = common.new_action(name, "NODETREE", "TadFrame")
@@ -228,8 +230,8 @@ def _attach_tad_action(material, anim, name):
 
 
 def _build_tad_flipbook(name, slot, table, tex_buf, tad_anims, source):
-    """Build ``(atlas_image, tile_count, anim)`` if ``tad_anims`` targets ``slot``. The first
-    tile is the untouched picture."""
+    """Build ``(atlas_image, tile_count, [(anim, tile_map), ...])`` for all ``tad_anims``
+    targeting ``slot``. Tile 0 is the untouched picture."""
     if not tex_buf or not tad_anims or table is None:
         return None
     entry_idx = table.entry_index(slot)
@@ -238,18 +240,26 @@ def _build_tad_flipbook(name, slot, table, tex_buf, tad_anims, source):
     matches = [a for a in tad_anims if a.dst_entry == entry_idx and a.keys]
     if not matches:
         return None
-    anim = next((a for a in matches if a.autoplay), matches[0])
     dst_im = table.image(slot)
-    src_im = tad.decode_source_for_target(tex_buf, anim.src_entry, anim.dst_entry)
-    if dst_im is None or src_im is None:
+    if dst_im is None:
         return None
-    frames = tad.compose_frames(anim, dst_im.rgba, src_im.rgba)
-    if not frames:
+    src_images = {}
+    valid = []
+    for a in matches:
+        pair = (a.src_entry, a.dst_entry)
+        if pair not in src_images:
+            im = tad.decode_source_for_target(tex_buf, a.src_entry, a.dst_entry)
+            if im is not None:
+                src_images[pair] = im.rgba
+        if pair in src_images:
+            valid.append(a)
+    if not valid:
         return None
-    frames = [dst_im.rgba] + frames
+    frames, tile_maps = tad.build_multi_atlas(valid, dst_im.rgba, src_images)
+    tag = "_".join(a.name for a in valid)
     atlas = materials.atlas_image(
-        frames, "%s/tad/%d/%s" % (source, slot, anim.name), "%s_tad_%s" % (name, anim.name))
-    return atlas, len(frames), anim
+        frames, "%s/tad/%d/%s" % (source, slot, tag), "%s_tad_%s" % (name, tag))
+    return atlas, len(frames), list(zip(valid, tile_maps))
 
 
 def build_mesh(collection, armature, name, parts, table, source, options, tex_buf=b"", tad_anims=()):
@@ -392,15 +402,20 @@ def _material(name, key, table, source, options, tex_buf=b"", tad_anims=()):
     if environment >= 0:
         label += "_env"
     if flip is not None:
-        atlas, nframes, anim = flip
+        atlas, nframes, entries = flip
+        primary = next((a for a, _t in entries if a.autoplay), entries[0][0])
         mat = materials.build(label, base, "ALPHA" if alpha else "OPAQUE", options["shading"],
                               reflection=shine, two_sided=False,
                               alpha_ref=smd.GS_AREF / 128.0 if alpha else None,
                               flipbook=(atlas, nframes))
-        mat["dirge_tad_name"] = anim.name
-        mat["dirge_tad_autoplay"] = anim.autoplay
-        mat["dirge_tad_wait"] = "%d,%d" % (anim.wait_min, anim.wait_max)
-        _attach_tad_action(mat, anim, "%s_%s" % (label, anim.name))
+        mat["dirge_tad_name"] = primary.name
+        mat["dirge_tad_anims"] = ",".join(a.name for a, _t in entries)
+        mat["dirge_tad_autoplay"] = primary.autoplay
+        mat["dirge_tad_wait"] = "%d,%d" % (primary.wait_min, primary.wait_max)
+        # Attach autoplay animation first so it occupies the active action slot.
+        ordered = sorted(entries, key=lambda pair: not pair[0].autoplay)
+        for anim, tile_map in ordered:
+            _attach_tad_action(mat, anim, "%s_%s" % (label, anim.name), tile_map=tile_map)
         return mat
     return materials.build(label, base, "ALPHA" if alpha else "OPAQUE", options["shading"],
                            reflection=shine, two_sided=False,

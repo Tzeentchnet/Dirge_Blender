@@ -172,7 +172,7 @@ class DIRGE_PT_levels(_Child, bpy.types.Panel):
         column.use_property_split = True
         column.use_property_decorate = False
         for name in ("scale", "level_shading", "level_animations", "level_environments",
-                     "level_occluders", "level_collision", "level_eib",
+                     "level_occluders", "level_collision", "level_eib", "level_lights",
                      "level_stage", "level_stage_models"):
             column.prop(state, name)
         parts = [p.number for p in state.parts if p.use]
@@ -186,6 +186,7 @@ class DIRGE_PT_levels(_Child, bpy.types.Panel):
         operator.occluders = state.level_occluders
         operator.collision = state.level_collision
         operator.eib = state.level_eib
+        operator.lights = state.level_lights
         operator.stage = state.level_stage
         operator.stage_models = state.level_stage_models
         layout.operator("dirge.game_colours", icon="COLOR")

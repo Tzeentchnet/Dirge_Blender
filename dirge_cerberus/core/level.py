@@ -164,22 +164,29 @@ def _chain(buf, base, offset, problems):
 
 
 def _after_mscnt(buf, start):
-    """Offset behind the MSCNT that ends the packet at ``start``."""
+    """Offset behind the MSCNT that ends the packet at ``start`` (matching DirgePC bmd_chains.py)."""
     p = start
-    while True:
+    end = len(buf)
+    while p + 4 <= end:
         word = struct.unpack_from("<I", buf, p)[0]
         cmd, num = (word >> 24) & 0x7F, (word >> 16) & 0xFF
         if cmd == vif.MSCNT:
             return p + 4
         if cmd >= 0x60:
-            bits = ((cmd >> 2 & 3) + 1) * (32, 16, 8, 16)[cmd & 3]
-            p += 4 + ((num or 256) * bits // 8 + 3 & ~3)
+            n = num or 256
+            bits = 16 * n if (cmd & 0xF) == 0xF else ((cmd >> 2 & 3) + 1) * (32, 16, 8, 16)[cmd & 3] * n
+            p += 4 + ((bits + 31) // 32) * 4
+        elif cmd == 0x4A:                               # MPG
+            p += 4 + (num or 256) * 8
+        elif cmd in (0x50, 0x51):                       # DIRECT / DIRECTHL
+            p += 4 + ((word & 0xFFFF) or 65536) * 16
         elif cmd == vif.STMASK:
             p += 8
         elif cmd in (vif.STROW, vif.STCOL):
             p += 20
         else:
             p += 4
+    return end
 
 
 def _tree(buf, base, root, problems):

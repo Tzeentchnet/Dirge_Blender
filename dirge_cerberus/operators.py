@@ -330,6 +330,7 @@ class DIRGE_OT_import_level(_Import, bpy.types.Operator):
     occluders: BoolProperty(name="Occluder Quads", default=False)
     collision: BoolProperty(name="Collision & Walk Mesh", default=False)
     eib: BoolProperty(name="Area Streaming Boxes", default=False)
+    lights: BoolProperty(name="Light Grid", default=False)
     stage: BoolProperty(name="Stage Placements", default=False)
     stage_models: BoolProperty(name="Spawn Stage Models", default=False)
 
@@ -346,7 +347,7 @@ class DIRGE_OT_import_level(_Import, bpy.types.Operator):
                 "scale": self.scale, "shading": self.shading, "animations": self.animations,
                 "environments": self.environments, "occluders": self.occluders},
                 window.progress_update)
-            if self.collision or self.eib:
+            if self.collision or self.eib or self.lights:
                 numbers = [n for n in (parts if parts is not None else zone.chunks) if n in zone.chunks]
                 for number in numbers:
                     if catalog.has_collision(zone.number, number):
@@ -354,7 +355,8 @@ class DIRGE_OT_import_level(_Import, bpy.types.Operator):
                         objects += build_collision.build_chunk(
                             builder.collection, "%s_c%02x" % (builder.label, number),
                             cid, eib_boxes, scale=self.scale,
-                            import_cid=self.collision, import_eib=self.eib)
+                            import_cid=self.collision, import_eib=self.eib,
+                            import_lights=self.lights)
             if self.stage and catalog.has_stage(zone.number):
                 objects += build_stage.build(
                     context, catalog, zone, scale=self.scale,
@@ -381,12 +383,14 @@ class DIRGE_OT_import_collision(_Import, bpy.types.Operator):
     scale: FloatProperty(name="Scale", default=0.1, min=0.0001, max=100.0)
     collision: BoolProperty(name="Collision & Walk Mesh", default=True)
     eib: BoolProperty(name="Area Streaming Boxes", default=True)
+    lights: BoolProperty(name="Light Grid", default=False)
 
     def run(self, context, catalog):
         zone = catalog.zone(self.zone)
         parts = [int(p, 0) for p in self.parts.split(",") if p.strip()] or None
         objects = build_collision.build(context, catalog, zone, parts, scale=self.scale,
-                                        import_cid=self.collision, import_eib=self.eib)
+                                        import_cid=self.collision, import_eib=self.eib,
+                                        import_lights=self.lights)
         return "Imported %s collision: %d objects" % (zone.name, len(objects))
 
 

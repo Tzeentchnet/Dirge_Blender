@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Import CID collision/walk meshes and EIB area-streaming boxes into Blender."""
+import math
+
 import bpy
 import numpy as np
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 from ..core import collision as core
 from . import common
@@ -51,9 +53,41 @@ def _tri_mesh(collection, name, verts, tris, scale, attrs=None):
     return ob
 
 
-def build_chunk(parent_collection, label, cid, eib, scale=0.1, import_cid=True, import_eib=False):
+def _build_lights(parent_collection, label, grid, scale):
+    """Import CID ``+0x98`` light grid records as Blender POINT/SPOT lights."""
+    if grid is None or not grid.lights:
+        return []
+    lcol = common.collection(label + "_lights", parent_collection)
+    out = []
+    for lr in grid.lights:
+        kind = "SPOT" if lr.is_spot else "POINT"
+        ldata = bpy.data.lights.new("%s_l%03d" % (label, lr.index), kind)
+        ldata.color = tuple(max(0.0, float(c)) for c in lr.rgb)
+        # DirgePC FUN_00270d08: col = rgb * k * 100 / d^2 (Blender point/spot watts ~ 4*pi * intensity).
+        ldata.energy = max(0.0, float(lr.intensity) * 100.0 * scale * scale)
+        if lr.is_spot:
+            cos_lim = max(-1.0, min(1.0, lr.spot_cos))
+            ldata.spot_size = 2.0 * math.acos(cos_lim)
+        ob = bpy.data.objects.new(ldata.name, ldata)
+        ob.location = common.points(np.asarray([lr.position], float), scale)[0].tolist()
+        if lr.is_spot:
+            dvec = np.asarray(lr.spot_dir, float)
+            norm = float(np.linalg.norm(dvec))
+            if norm > 1e-6:
+                bdir = common.points((dvec / norm)[None, :], 1.0)[0]
+                ob.rotation_euler = Vector((0.0, 0.0, -1.0)).rotation_difference(Vector(bdir.tolist())).to_euler()
+        ob["dirge_light_type"] = lr.light_type
+        ob["dirge_light_k"] = float(lr.intensity)
+        lcol.objects.link(ob)
+        out.append(ob)
+    return out
+
+
+def build_chunk(parent_collection, label, cid, eib, scale=0.1, import_cid=True, import_eib=False,
+                import_lights=False):
     """Import one chunk's ``cid`` and/or ``eib`` data. Returns list of created objects."""
-    if (not import_cid or cid is None) and (not import_eib or not eib):
+    has_lights = import_lights and cid is not None and cid.light_grid is not None
+    if (not import_cid or cid is None) and (not import_eib or not eib) and not has_lights:
         return []
     col = common.collection(label + "_col", parent_collection)
     out = []
@@ -129,11 +163,14 @@ def build_chunk(parent_collection, label, cid, eib, scale=0.1, import_cid=True, 
             }
             out.append(_wire_box(eib_col, "%s_eib_%02d_%02x_%02x" % (label, box.index, box.chunks[0], box.chunks[1]),
                                  mat_b, (-half,) * 3, (half,) * 3, props))
+    if import_lights and cid is not None and cid.light_grid is not None:
+        out += _build_lights(col, label, cid.light_grid, scale)
     return out
 
 
-def build(context, catalog, zone, chunks=None, scale=0.1, import_cid=True, import_eib=False):
-    """Standalone import of collision and EIB boxes for a zone."""
+def build(context, catalog, zone, chunks=None, scale=0.1, import_cid=True, import_eib=False,
+          import_lights=False):
+    """Standalone import of collision, light grid, and EIB boxes for a zone."""
     label = "z%03d" % zone.number
     root = common.collection("%s %s Collision" % (label, zone.name), context.scene.collection)
     out = []
@@ -143,5 +180,6 @@ def build(context, catalog, zone, chunks=None, scale=0.1, import_cid=True, impor
             continue
         cid, eib = catalog.collision(zone.number, number)
         out += build_chunk(root, "%s_c%02x" % (label, number), cid, eib,
-                           scale=scale, import_cid=import_cid, import_eib=import_eib)
+                           scale=scale, import_cid=import_cid, import_eib=import_eib,
+                           import_lights=import_lights)
     return out

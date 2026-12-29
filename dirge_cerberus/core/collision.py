@@ -3,10 +3,11 @@
 
 Supports both CID families shipped on the disc:
 - v2 (test/tutorial maps): inline type-7 quad leaves.
-- v9-v19 (all retail maps): four sub-trees (``+0x38`` walk mesh & character primitives,
-  ``+0x58`` raycast/visibility, ``+0x78`` physics-prop primitives, ``+0x98`` nearest/light-2)
-  holding tag-0 indexed faces, tag-1 oriented primitives, and tag-2 VU/VIF-packed packets,
-  plus the surface visibility bitmask table at ``+0x20/+0x24``.
+- v9-v19 (all retail maps): three collision sub-trees (``+0x38`` walk mesh & character
+  primitives, ``+0x58`` raycast/visibility, ``+0x78`` physics-prop primitives) holding
+  tag-0 indexed faces, tag-1 oriented primitives, and tag-2 VU/VIF-packed packets, the
+  surface visibility bitmask table at ``+0x20/+0x24``, and (for ``version >= 0x12``) the
+  ``+0x98`` light grid (``tag == 3`` records of stride ``0x70``, ``FUN_00270d08``).
 """
 import math
 import struct
@@ -48,10 +49,45 @@ class EibBox:
         self.chunks = chunks        # (chunk_a, chunk_b)
 
 
+class LightRecord:
+    """One point or spot light from a CID ``+0x98`` light grid (``tag == 3``, stride ``0x70``)."""
+    __slots__ = ("index", "offset", "position", "light_type", "spot_dir", "spot_cos",
+                 "rgb", "intensity")
+
+    def __init__(self, index, offset, position, light_type, spot_dir, spot_cos, rgb, intensity):
+        self.index = int(index)
+        self.offset = int(offset)
+        self.position = tuple(float(x) for x in position)
+        self.light_type = int(light_type)       # 2 = spot light
+        self.spot_dir = tuple(float(x) for x in spot_dir)
+        self.spot_cos = float(spot_cos)
+        self.rgb = tuple(float(x) for x in rgb)
+        self.intensity = float(intensity)
+
+    @property
+    def is_spot(self):
+        return self.light_type == 2
+
+
+class LightGrid:
+    """Cell-indexed room light grid at CID ``payload+0x98`` (``version >= 0x12``, ``FUN_00270d08``)."""
+    __slots__ = ("cell_size", "x0", "z0", "nx", "nz", "cells", "lights")
+
+    def __init__(self, cell_size, x0, z0, nx, nz, cells, lights):
+        self.cell_size = float(cell_size)
+        self.x0 = float(x0)
+        self.z0 = float(z0)
+        self.nx = int(nx)
+        self.nz = int(nz)
+        self.cells = cells          # list[list[int]] indices into self.lights
+        self.lights = lights        # list[LightRecord]
+
+
 class CollisionData:
     """Decoded ``cid`` payload."""
     __slots__ = ("version", "vertices", "triangles", "surface", "subtree", "source",
-                 "mask", "surf_index", "walk_verts", "walk_polys", "surf_table", "problems")
+                 "mask", "surf_index", "walk_verts", "walk_polys", "surf_table",
+                 "light_grid", "problems")
 
     def __init__(self, version=0):
         self.version = version
@@ -65,7 +101,52 @@ class CollisionData:
         self.walk_verts = np.zeros((0, 3), np.float32)
         self.walk_polys = []
         self.surf_table = []        # list of (u32, u32, u32, u32) visibility bitmasks
+        self.light_grid = None      # LightGrid or None
         self.problems = []
+
+
+def _parse_light_grid(buf, base, limit):
+    """Parse CID ``payload+0x98`` light grid (``version >= 0x12``, ``FUN_0026a710`` / ``FUN_00270d08``)."""
+    if base + 0xB0 > limit:
+        return None
+    count = struct.unpack_from("<i", buf, base + 0x98)[0]
+    grid_rel = struct.unpack_from("<I", buf, base + 0xA8)[0]
+    if count <= 0 or not grid_rel:
+        return None
+    g = base + grid_rel
+    if g + 0x10 > limit:
+        return None
+    cell_size, x0, z0 = struct.unpack_from("<3f", buf, g)
+    nx, nz = struct.unpack_from("<2h", buf, g + 0x0C)
+    ncells = nx * nz
+    if nx <= 0 or nz <= 0 or ncells > 1000000 or g + 0x10 + 4 * ncells > limit:
+        return None
+    lights, by_rel, cells = [], {}, []
+    for c in range(ncells):
+        cl_rel = struct.unpack_from("<I", buf, g + 0x10 + 4 * c)[0]
+        cell_list = []
+        if cl_rel:
+            cl = base + cl_rel
+            if cl + 16 <= limit:
+                n = struct.unpack_from("<i", buf, cl)[0]
+                if 0 < n < 100000 and cl + 16 + 4 * n <= limit:
+                    for k in range(n):
+                        r_rel = struct.unpack_from("<I", buf, cl + 16 + 4 * k)[0]
+                        if r_rel not in by_rel:
+                            ro = base + r_rel
+                            if ro + 0x70 > limit:
+                                continue
+                            pos = struct.unpack_from("<3f", buf, ro + 0x40)
+                            ltype = struct.unpack_from("<i", buf, ro + 0x4C)[0]
+                            spot = struct.unpack_from("<4f", buf, ro + 0x50)
+                            rgb = struct.unpack_from("<3f", buf, ro + 0x60)
+                            intensity = struct.unpack_from("<f", buf, ro + 0x6C)[0]
+                            by_rel[r_rel] = len(lights)
+                            lights.append(LightRecord(
+                                by_rel[r_rel], r_rel, pos, ltype, spot[:3], spot[3], rgb, intensity))
+                        cell_list.append(by_rel[r_rel])
+        cells.append(cell_list)
+    return LightGrid(cell_size, x0, z0, nx, nz, cells, lights) if lights else None
 
 
 def _parse_v2(buf, base, end, out):
@@ -308,7 +389,12 @@ def parse_cid(buf, base, end=None):
     walk_poly_records = []       # (face_offset_rel, verts, flags, material, nbr_ptrs)
     walk_face_to_idx = {}
 
-    for sub_idx, sub_off in enumerate(SUBTREE_OFFS):
+    # For version >= 0x12, sub-tree 3 (+0x98) holds tag-3 light-grid records, not collision geometry.
+    if version >= 0x12:
+        out.light_grid = _parse_light_grid(buf, base, limit)
+    col_subtrees = SUBTREE_OFFS[:3] if version >= 0x12 else SUBTREE_OFFS
+
+    for sub_idx, sub_off in enumerate(col_subtrees):
         if base + sub_off + 0x14 > limit:
             continue
         ncount = struct.unpack_from("<i", buf, base + sub_off)[0]

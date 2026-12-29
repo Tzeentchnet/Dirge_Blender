@@ -131,6 +131,50 @@ def decode_source_for_target(tex_buf, src_entry, dst_entry):
     return im
 
 
+def compose_state(anims, dst_rgba, src_images, active_keys):
+    """Composite multiple active ``texanm.tad`` animations onto ``dst_rgba`` in animation order.
+
+    Matches ``FUN_005aa9e8`` / ``DirgePC event_actors.js``: starts from the base target image
+    and applies each active ``(anim_index, key_index)`` rect in order.
+    ``src_images`` maps ``(src_entry, dst_entry)`` to decoded uint8 RGBA arrays.
+    """
+    dh, dw = dst_rgba.shape[:2]
+    canvas = dst_rgba.copy()
+    for anim_idx, key_idx in active_keys:
+        anim = anims[anim_idx]
+        if not (0 <= key_idx < len(anim.keys)):
+            continue
+        src_rgba = src_images.get((anim.src_entry, anim.dst_entry))
+        if src_rgba is None:
+            continue
+        sh, sw = src_rgba.shape[:2]
+        key = anim.keys[key_idx]
+        w = min(anim.width, max(0, dw - anim.dx), max(0, sw - key.sx))
+        h = min(anim.height, max(0, dh - anim.dy), max(0, sh - key.sy))
+        if anim.dx >= 0 and anim.dy >= 0 and key.sx >= 0 and key.sy >= 0 and w > 0 and h > 0:
+            canvas[anim.dy:anim.dy + h, anim.dx:anim.dx + w] = (
+                src_rgba[key.sy:key.sy + h, key.sx:key.sx + w])
+    return canvas
+
+
+def build_multi_atlas(anims, dst_rgba, src_images):
+    """Build ``(frames, tile_maps)`` for all ``anims`` sharing one target texture entry.
+
+    ``frames[0]`` is the untouched base texture; subsequent tiles hold every key of each
+    animation in order. ``tile_maps`` maps each animation index (position in ``anims``) to
+    its list of tile indices matching ``anim.keys``.
+    """
+    frames = [dst_rgba]
+    tile_maps = []
+    for ai, anim in enumerate(anims):
+        tmap = []
+        for ki in range(len(anim.keys)):
+            tmap.append(len(frames))
+            frames.append(compose_state(anims, dst_rgba, src_images, ((ai, ki),)))
+        tile_maps.append(tmap)
+    return frames, tile_maps
+
+
 def compose_frames(anim, dst_rgba, src_rgba):
     """Build full composited RGBA frames (uint8 [H, W, 4]) for each key of ``anim``.
 
@@ -139,15 +183,5 @@ def compose_frames(anim, dst_rgba, src_rgba):
     """
     if not anim.keys:
         return []
-    dh, dw = dst_rgba.shape[:2]
-    sh, sw = src_rgba.shape[:2]
-    out = []
-    for key in anim.keys:
-        canvas = dst_rgba.copy()
-        w = min(anim.width, max(0, dw - anim.dx), max(0, sw - key.sx))
-        h = min(anim.height, max(0, dh - anim.dy), max(0, sh - key.sy))
-        if anim.dx >= 0 and anim.dy >= 0 and key.sx >= 0 and key.sy >= 0 and w > 0 and h > 0:
-            canvas[anim.dy:anim.dy + h, anim.dx:anim.dx + w] = (
-                src_rgba[key.sy:key.sy + h, key.sx:key.sx + w])
-        out.append(canvas)
-    return out
+    return [compose_state([anim], dst_rgba, {(anim.src_entry, anim.dst_entry): src_rgba}, ((0, k),))
+            for k in range(len(anim.keys))]

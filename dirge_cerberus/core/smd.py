@@ -63,8 +63,8 @@ class Mesh:
     """One ``smd`` chunk at its rest pose, in model space.
 
     ``influences`` holds (vertex, bone, weight) as three arrays; ``draws`` index ``positions``."""
-    __slots__ = ("name", "variant", "positions", "normals", "influences", "draws", "cloth",
-                 "cloth_groups", "cloth_vertex_map", "spread", "problems")
+    __slots__ = ("name", "version", "variant", "positions", "normals", "influences", "draws",
+                 "cloth", "cloth_groups", "cloth_vertex_map", "spread", "problems")
 
     @property
     def triangle_count(self):
@@ -268,11 +268,18 @@ def load_mesh(buf, chunk, world):
         raise MeshError("%s: no SM2 mesh" % chunk.name)
     mesh = Mesh()
     mesh.name, mesh.problems = chunk.name, []
+    mesh.version = buf[base + 4]
     groups, = struct.unpack_from("<H", buf, base + 0x0A)
     mesh.variant, = struct.unpack_from("<h", buf, base + 0x12)
     table, = struct.unpack_from("<I", buf, base + 0x20)
-    records, cloth_vertices, cloth_groups = struct.unpack_from("<3h", buf, base + 0x0C)
-    mesh.cloth = records > 0 and cloth_groups > 0
+    # Cloth header fields at +0x0C..+0x11 exist on SM2 version >= 4 only; v3 stores other data here
+    # (e.g. w003 has 0xffb8 at +0x10 and 0x10 at +0x24).
+    if mesh.version >= 4:
+        records, cloth_vertices, cloth_groups = struct.unpack_from("<3h", buf, base + 0x0C)
+        mesh.cloth = records > 0 and cloth_groups > 0
+    else:
+        records = cloth_vertices = cloth_groups = 0
+        mesh.cloth = False
     mesh.cloth_groups = _cloth_groups(buf, base, chunk.end, cloth_groups) if mesh.cloth else []
     mesh.cloth_vertex_map = {}
 

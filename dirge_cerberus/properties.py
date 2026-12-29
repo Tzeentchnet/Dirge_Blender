@@ -119,6 +119,8 @@ class DirgeState(bpy.types.PropertyGroup):
                                   description="Import CID walk mesh, raycast geometry, and primitives")
     level_eib: BoolProperty(name="Area Streaming Boxes", default=False,
                             description="Import EIB streaming trigger volumes as wireframe boxes")
+    level_lights: BoolProperty(name="Light Grid", default=False,
+                               description="Import CID +0x98 point and spot light grid records")
     level_stage: BoolProperty(name="Stage Placements", default=False,
                               description="Import actor placements, triggers, ladders, gimmicks, and sound volumes")
     level_stage_models: BoolProperty(name="Spawn Stage Models", default=False,
