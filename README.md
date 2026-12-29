@@ -82,7 +82,11 @@ The expression is one number on the armature data, `dirge_expression`, with an a
 switch the body to another clip, and the keys can be moved in the Dope Sheet and work without the add-on. Which expressions there are
 depends on the character: many can only close their eyes.
 
-![Close-ups of Shelke, blinking, angry and with closed eyes, and of Shelke as a child, blinking and smiling](docs/images/shelke_expressions.webp)
+Shelke's cutscene model, `n013`, has no such pictures and no *Expressions* panel. Bones move its lips, jaw, eyelids and brows instead, so its
+expressions come with the animations: choose *Cutscenes* and import clips whose names contain `sk`. The faces below are from `cr612sk`, `wrc12sk`,
+`dg602sk` and `md502sk`, with the body held still:
+
+![Four close-ups of Shelke with the faces of cutscenes: crying out, angry, sad and with a slight smile](docs/images/shelke_expressions.webp)
 
 **Levels.** Choose a zone and its parts. Moving pieces that a script starts in the game, such as doors, get a muted NLA track: unmute it to
 play the movement. Objects named `..._group` + number are pieces that the game shows only at certain times.
