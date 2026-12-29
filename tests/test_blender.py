@@ -5,6 +5,7 @@
 """
 import os
 import sys
+import tempfile
 import unittest
 
 import bpy
@@ -16,7 +17,7 @@ ISO = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else os.environ.get
 
 import dirge_cerberus                                      # noqa: E402
 from dirge_cerberus import faces, session                  # noqa: E402
-from dirge_cerberus.build import character, common, expression, face_rig     # noqa: E402
+from dirge_cerberus.build import character, common, expression, face_rig, materials     # noqa: E402
 from dirge_cerberus.core import cloth, skeleton, smd, tad, texture     # noqa: E402
 
 
@@ -485,6 +486,70 @@ class Characters(Case):
         kinds = [o.type for o in bpy.context.active_object.children]
         self.assertIn("EMPTY", kinds)
         self.assertGreater(kinds.count("MESH"), 1)
+
+
+class Reflections(Case):
+    def test_strength(self):
+        """The strength of every reflection is imported; the headband shines much less than the metal."""
+        bpy.ops.dirge.import_character(source=ISO, key="p000")
+        found = set()
+        for m in bpy.context.active_object.children[0].data.materials:
+            pictures = [n.image.name.split("_mesh_")[1] for n in m.node_tree.nodes if n.type == "TEX_IMAGE"]
+            shine = [p for p in pictures if "envmap" in p]
+            self.assertEqual(len(shine), "dirge_reflection" in m, m.name)
+            if shine:
+                base = next(p for p in pictures if p not in shine)
+                found.add((base, shine[0], round(m["dirge_reflection"] * 255)))
+        self.assertEqual(found, {("p000_1_b", "envmap1", 128), ("p000_1_b", "envmap1", 172), ("p000_1_c", "envmap2", 48)})
+
+    def test_colours(self):
+        """Rendered colours are those of the console: texture + map x strength x alpha of the texture."""
+        def picture(name, *rows):
+            pixels = np.array(rows, np.uint8).repeat(8, 0).repeat(8, 1)
+            return materials.image(texture.Image(name, pixels, 0), "test/" + name, name)
+
+        base, shine, turned = np.array([100, 40, 60]), np.array([120, 60, 200]), np.array([30, 180, 90])
+        plain, half, solid = (picture("%d" % a, [[*base, a]] * 2, [[*base, a]] * 2) for a in (0, 64, 128))
+        # A surface that faces the camera shows the middle; one turned up and to the right, that corner.
+        even = picture("even", [[*shine, 128]] * 2, [[*shine, 128]] * 2)
+        corner = picture("corner", [[0, 0, 0, 128], [*turned, 128]], [[0, 0, 0, 128]] * 2)
+        up_right = np.array([1.0, 1, 1]) / 3 ** 0.5
+        cases = (   # texture, reflection, vertex colour, normal, expected
+            (half, (even, 0.4, False), 1.0, None, base + shine * 0.4 * 0.5),
+            (solid, (even, 0.4, False), 1.0, None, base + shine * 0.4),
+            (plain, (even, 1.0, False), 1.0, None, base),
+            (half, (even, 1.0, True), 1.0, None, base + shine * 0.5),
+            (solid, (even, 1.0, True), 1.0, None, base),
+            (solid, (even, 0.4, False), 0.5, None, (base + shine * 0.4) * 0.5),
+            (solid, (corner, 1.0, False), 1.0, up_right, base + turned))
+        scene = bpy.context.scene
+        for i, (surface, reflection, grey, normal, _expected) in enumerate(cases):
+            mesh = bpy.data.meshes.new("quad")
+            mesh.from_pydata([(i, 0, 0), (i + 1, 0, 0), (i + 1, 1, 0), (i, 1, 0)], [], [(0, 1, 2, 3)])
+            mesh.uv_layers.new(name="UVMap")
+            mesh.color_attributes.new("Color", "FLOAT_COLOR", "CORNER").data.foreach_set(
+                "color", [*[grey ** 2.2] * 3, 1.0] * 4)
+            if normal is not None:
+                mesh.normals_split_custom_set([normal] * 4)
+            mesh.materials.append(materials.build("quad", surface, shading="UNLIT", reflection=reflection))
+            scene.collection.objects.link(bpy.data.objects.new("quad", mesh))
+        camera = bpy.data.objects.new("camera", bpy.data.cameras.new("camera"))
+        scene.collection.objects.link(camera)
+        camera.data.type, camera.data.ortho_scale = "ORTHO", len(cases)
+        camera.location = len(cases) / 2, 0.5, 5
+        scene.camera = camera
+        render = scene.render
+        render.engine, render.resolution_x, render.resolution_y = "BLENDER_EEVEE", 16 * len(cases), 16
+        scene.eevee.taa_render_samples = 4
+        scene.view_settings.view_transform = "Standard"
+        with tempfile.TemporaryDirectory() as folder:
+            render.filepath = os.path.join(folder, "quads.png")
+            bpy.ops.render.render(write_still=True)
+            image = bpy.data.images.load(render.filepath)
+            pixels = np.array(image.pixels[:]).reshape(16, -1, 4)[..., :3] * 255
+        for i, case in enumerate(cases):
+            # The nodes use a plain 2.2 curve, which differs a little from the screen's in the dark.
+            np.testing.assert_allclose(pixels[8, 16 * i + 8], case[-1], atol=7, err_msg="case %d" % i)
 
 
 class Levels(Case):

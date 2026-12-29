@@ -240,7 +240,8 @@ def build_mesh(collection, armature, name, parts, table, source, options, face=N
         cloth_ids.append(part_cids)
         for d in sorted(part.draws, key=lambda x: x.draw_order):
             tri = d.indices[:, [0, 2, 1]]                  # the front is clockwise in the game
-            key = (d.slot, d.environment if d.is_reflection else -1, d.alpha_test)
+            mirror = (d.environment, d.shine, bool(d.flags & smd.NOT_ON_OPAQUE)) if d.is_reflection else None
+            key = d.slot, d.alpha_test, mirror
             if key not in made:
                 made[key] = len(slots)
                 slots.append(_material(name, key, table, source, options, armature, face))
@@ -331,7 +332,7 @@ def build_mesh(collection, armature, name, parts, table, source, options, face=N
 
 
 def _material(name, key, table, source, options, armature, face=None):
-    slot, environment, alpha = key
+    slot, alpha, mirror = key
 
     def picture(number):
         decoded = table.image(number) if table is not None and number is not None and number >= 0 else None
@@ -341,18 +342,21 @@ def _material(name, key, table, source, options, armature, face=None):
 
     animated = face is not None and slot >= 0 and table.entry_index(slot) == face.entry
     base = None if animated else picture(slot)
-    shine = None
-    if environment >= 0 and options["reflections"] and table is not None:
-        shine = picture(table.environment_slot(environment if environment not in (0, 255) else 1))
+    reflection = None
+    if mirror and options["reflections"] and table is not None:
+        environment, shine, not_on_opaque = mirror
+        reflection = picture(table.environment_slot(environment if environment not in (0, 255) else 1))
+        if reflection is not None:
+            reflection = reflection, shine, not_on_opaque
     label = "%s_%02d" % (name, slot) if slot >= 0 else name + "_plain"
     if alpha:
         label += "_alpha"
-    if environment >= 0:
+    if mirror:
         label += "_env"
     if animated:
         atlas = materials.atlas_image(face.tiles, "%s/tad/%d" % (source, slot), name + "_expressions")
         mat = materials.build(label, base, "ALPHA" if alpha else "OPAQUE", options["shading"],
-                              reflection=shine, two_sided=False,
+                              reflection=reflection, two_sided=False,
                               alpha_ref=smd.GS_AREF / 128.0 if alpha else None,
                               flipbook=(atlas, len(face.tiles)))
         expression.drive(mat.node_tree, armature)
@@ -365,7 +369,7 @@ def _material(name, key, table, source, options, armature, face=None):
             _attach_tad_action(mat, run, "%s_%s" % (label, run.name))
         return mat
     return materials.build(label, base, "ALPHA" if alpha else "OPAQUE", options["shading"],
-                           reflection=shine, two_sided=False,
+                           reflection=reflection, two_sided=False,
                            alpha_ref=smd.GS_AREF / 128.0 if alpha else None)
 
 

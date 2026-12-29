@@ -9,6 +9,7 @@ from . import container, vif
 MAGIC = b"SM2\0"
 ALPHA_TEST = 0x02          # descriptor flag: cut out / blended by texture alpha (AREF 100)
 ENVIRONMENT = 0x60         # descriptor flags: reflection pass drawn over the base pass
+NOT_ON_OPAQUE = 0x100      # descriptor flag: no reflection where the texture's alpha is 0x80 or more
 GS_AREF = 100              # FUN_005b19b8: TEST 0x5364d -> ATE GEQUAL AREF 100
 POOL = 256
 
@@ -47,7 +48,7 @@ class MeshError(Exception):
 
 class Draw:
     """A run of triangles that share one material."""
-    __slots__ = ("slot", "environment", "flags", "group", "deferred", "draw_order",
+    __slots__ = ("slot", "environment", "shine", "flags", "group", "deferred", "draw_order",
                  "indices", "uv", "colour")
 
     @property
@@ -322,7 +323,8 @@ def load_mesh(buf, chunk, world):
         for off, vif_start in described[number]:
             d = Draw()
             d.group, d.deferred, d.draw_order = number, bool(group_flags & 1), draw_order
-            d.slot, d.environment, d.flags = buf[base + off], buf[base + off + 2], buf[base + off + 4]
+            d.slot, d.environment, d.shine, d.flags = struct.unpack_from("<BxBBH", buf, base + off)
+            d.shine /= 255.0                                # strength of the reflection
             d.slot = -1 if d.slot == 0xFF else d.slot
             end = min([base + v for v in after.get(vif_start, ())]
                       + [g for g in starts if g > base + vif_start] + [chunk.end])

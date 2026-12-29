@@ -150,7 +150,7 @@ bpy.ops.dirge.import_level(zone=128, parts="0,3")                   # empty part
 - Tested with the US release (SLUS-21419). Other releases may work, but have not been tried.
 - Names were given by looking at the models, because the game keeps them encrypted. Unclear ones only have a number.
 - Capes and fur follow the animated bones. *Bake Cloth Simulation* adds the game's short cloth movement at the start of a clip as shape keys, which follow whichever action the armature plays. With *Merge Seams*, both sides of a cape move as one. The movement that starts when the character turns is not baked. The vertex group `dirge_cloth_pin` marks the fixed points, for use with Blender's own cloth.
-- Reflections are an approximation (exact SMD env-map UV math is still open).
+- Reflections follow the game's formula. Parts that use the game's shared highlight, mostly weapons, show no reflection, or that of another part of the same model.
 - *Texture Animations* (`texanm.tad`) bring blinks and expressions, which are pictures of the eyes. The game waits for a random time between blinks; the import always waits for the average. Which expression a cutscene shows at what time is not imported. The names of the expressions were given by looking at them.
 - Other cutscene models have faces with bones too, but only those of Shelke, Vincent and Yuffie have ready-made expressions so far. The others move their faces with the clips of their scenes.
 - Collision/walk meshes (`cid`), area-streaming boxes (`eib`), BMD occluder quads, environment light/fog metadata, and stage placements (`06ZZ0001`) can be imported via the Levels panel or `bpy.ops.dirge.import_collision` / `bpy.ops.dirge.import_stage`.

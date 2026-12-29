@@ -255,8 +255,9 @@ A descriptor:
 | Offset | Type | Meaning |
 |---|---|---|
 | +0x00 | u8 | Texture slot, 0xFF = none |
-| +0x02 | u8 | Reflection map, counted from 1 |
-| +0x04 | u8 | Flags: 0x02 uses alpha, 0x40 has a reflection |
+| +0x02 | u8 | Reflection map, counted from 1; 0 = the map that all models share |
+| +0x03 | u8 | Strength of the reflection / 255 |
+| +0x04 | u16 | Flags: 0x02 uses alpha, 0x40 has a reflection, 0x100 leaves the reflection out where the texture is opaque |
 | +0x14 | u32 | Draw stream |
 
 The stream consists of packets that each end with `MSCNT`:
@@ -270,6 +271,25 @@ The stream consists of packets that each end with `MSCNT`:
 
 A stream ends at the next descriptor's stream, the next group, or the end of the chunk. It may contain DMA tags
 that have to be skipped.
+
+### Reflections
+
+Triangles with a reflection are drawn twice. The second time adds the reflection map to the picture:
+
+```
+u, v   = normal.xy / 2 + 0.5                               normal in camera space: x right, y down
+colour = texture × light + map × light × strength × alpha
+```
+
+*Light* includes the vertex colour. *Alpha* is what the first drawing left behind: the texture's alpha times that of the vertex, 1.0 = 0x80.
+So the texture's alpha is a mask that says where the surface shines. Vincent's headband has a strength of 48 and an alpha of about a third to a
+half, his metal parts have 128 and 172.
+
+The map is picture `first map + number − 1` of the model. The shared map is not in the archive but in the program: a 16 × 16 white
+highlight named `spec` (US release: 0x4619c0). About a quarter of the triangle groups with a reflection use it, mostly those of weapons.
+
+In the program (US release) the setup is at 0x5af998, the matrix at 0x5b10f0, and the VU1 code at 0x467a94. The second drawing uses
+`ALPHA` 0x58 = Cs × Ad + Cd. Flag 0x20 would fade to the map (0x54), but nothing on the disc uses it.
 
 ### Front and back
 
@@ -454,6 +474,7 @@ A curve is a u16 key count, u16, then f32[4] keys: time, value, incoming and out
 | Linear keys | Linear F-curves on quaternions, which Blender normalises like the game |
 | Hermite keys | Bézier handles, an exact match |
 | Colour × texture / 128 | Multiply node on a float colour attribute. The factor is converted to linear light, because the console multiplies display values |
+| Reflection | The formula above, with the normal in camera space. The sum is made of display values, so both parts are converted there and back |
 | One-sided character meshes | Materials with *Backface Culling*. Cycles ignores it, and there the two sides of cloth would mix, so they are moved 0.01 units (1 mm) apart |
 | Level quads | Quads that start on the game's own diagonal |
 | Visibility groups | Separate objects named `..._group` + number |
@@ -463,7 +484,7 @@ Compared with the formulas above, bones in Blender 5.2 differ by less than 0.001
 
 Simplified on purpose:
 
-- Reflections use a sphere-map approximation; the game's exact formula is not decoded.
+- The shared reflection map is not read from the program. A model's own first map stands in for it; models without maps get no reflection.
 - Texture alpha above 0x80 is cut off at opaque.
 - The second drawing pass of 32 level objects is ignored.
 
@@ -505,7 +526,6 @@ Implemented in `dirge_cerberus/core/`:
 
 ## 14. Open questions
 
-- Exact SMD reflection/env-map UV projection formula (slot selection `obj+0x451 + desc[2] - 1` is known, gated by `DAT_004fcb00` bit 4).
 - `mod` v0x12+ / v0x13 clip trailer event payload layout (`FUN_005aed98` / `FUN_005ae738`; `z128` clips are `v0x10`).
 - Which model a cutscene clip belongs to without parsing encrypted `ev####` bytecode (`load_l`/`loadmotion_l`/`setmotion`).
 - Character names: encrypted in disc text-bins/scripts. The names in the add-on were given by looking at the models.

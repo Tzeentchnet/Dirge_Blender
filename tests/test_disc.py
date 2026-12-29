@@ -114,6 +114,24 @@ class Disc(unittest.TestCase):
         self.assertEqual((st["problems"], st["bones disagree"], st["not finite"]), (0, 0, 0), st)
         print(dict(st))
 
+    def test_reflections(self):
+        """Every reflection names one of the maps of its model, or 0 for the one that all models share."""
+        st, masked = Counter(), set()
+        for code in (c for c in self.codes if c >> 24 == 7 and c & 0x3F == 1 and c + 1 in disc()):
+            data = disc().read(code)
+            table = texture.MaterialTable(disc().read(code + 1))
+            for part in smd.load(data, skeleton.load(data)):
+                for d in part.draws:
+                    if d.is_reflection:
+                        st["shared" if d.environment == 0 else "own"] += 1
+                        st["no such map"] += d.environment > 0 and table.environment_slot(d.environment) is None
+                        st["no strength"] += d.shine == 0
+                        if d.flags & smd.NOT_ON_OPAQUE:
+                            masked.add(code)
+        self.assertGreater(st["own"], 700)
+        self.assertEqual((st["no such map"], st["no strength"], len(masked)), (0, 0, 8), st)
+        print(dict(st))
+
     def test_clips(self):
         codes = [c for c in self.codes if c >> 24 in (7, 0x0C) and container.is_container(disc().head(c, 0x20))
                  and disc().head(c, 0x20)[8:11] == b"rfd"]
