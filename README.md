@@ -28,6 +28,8 @@ Everything below was imported with this add-on and rendered in Blender. Only the
 
 ![Vincent running, seen from the side in seven steps](docs/images/run_animation.jpg)
 
+![Close-ups of Yuffie, Vincent, Shelke and Rosso, blinking one after another](docs/images/face_animation.webp)
+
 **Weapons and props**, not to scale
 
 ![Twelve models, among them Cerberus, Death Penalty, a jukebox and a tanker truck](docs/images/weapons_and_props.jpg)
