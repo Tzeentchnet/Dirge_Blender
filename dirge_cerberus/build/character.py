@@ -347,12 +347,9 @@ def _material(name, key, table, source, options, armature, face, highlight):
     reflection = None
     if mirror and options["reflections"]:
         environment, shine, not_on_opaque = mirror
-        if environment:
-            reflection = picture(table.environment_slot(environment))
-        elif highlight is not None:
-            reflection = materials.image(highlight, "program/highlight", "dirge_highlight")
-        if reflection is not None:
-            reflection = reflection, shine, not_on_opaque
+        shown = picture(table.environment_slot(environment)) if environment else materials.highlight(highlight)
+        if shown is not None:
+            reflection = materials.Reflection(shown, shine, not_on_opaque)
     label = "%s_%02d" % (name, slot) if slot >= 0 else name + "_plain"
     if alpha:
         label += "_alpha"

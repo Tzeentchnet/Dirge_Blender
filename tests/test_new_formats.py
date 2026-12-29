@@ -380,6 +380,29 @@ class TestLevelEnhancements(unittest.TestCase):
         ch.bucket = 5
         self.assertEqual(ch.sort_bucket, 5)
 
+    def test_colours_and_normals(self):
+        """Reflecting objects have a second array of four bytes: normals, which are no colours."""
+        def unpack(kind, address, data):
+            data = np.asarray(data)
+            return struct.pack("<I", kind << 24 | len(data) << 16 | address) + data.tobytes()
+        corners = np.array([[0, 0, 0], [16, 0, 0], [0, 0, 16]], "<i2")
+        packet = struct.pack("<I", 0x01000404) + unpack(0x6C, 0, np.array([[0] * 4, [0, 0x8000, 0, 0]], "<u4"))
+        packet += unpack(0x69, 2, corners) + b"\0\0" + unpack(0x6E, 3, np.array([[68, 72, 65, 128]] * 3, np.uint8))
+        packet += unpack(0x65, 4, np.zeros((3, 2), "<i2"))
+        end = struct.pack("<I", 0x17 << 24)
+        for normals in (None, np.array([[0, -127, 0, 127], [127, 0, 0, 127], [0, 0, -127, 127]], np.int8)):
+            head = bytearray(0x100 + 0xB0)
+            struct.pack_into("<I", head, 0x100 + 0xA4, 0x100)
+            more = unpack(0x6E, 5, normals) if normals is not None else b""
+            problems = []
+            c = level._chain(bytes(head) + packet + more + end, 0, 0x100, problems)
+            self.assertEqual(problems, [])
+            np.testing.assert_allclose(c.colour * 128, [[68, 72, 65, 128]] * 3)
+            if normals is None:
+                self.assertIsNone(c.normal)
+            else:
+                np.testing.assert_allclose(c.normal, [[0, -1, 0], [1, 0, 0], [0, 0, -1]])
+
     def test_after_mscnt_mpg_direct_v45(self):
         # Build packet: MPG (2 qw = 16B) + DIRECT (1 qw = 16B) + V4-5 (2 elems = 4B) + MSCNT
         pkt = bytearray()

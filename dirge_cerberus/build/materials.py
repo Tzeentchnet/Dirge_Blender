@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Images and node materials."""
+from collections import namedtuple
+
 import bpy
 
 SOURCE = "dirge_source"            # custom property that ties data to the file it came from
@@ -24,6 +26,11 @@ def image(decoded, source, name, raw_alpha=False):
     im[SOURCE] = source
     im["dirge_raw_alpha"] = bool(raw_alpha)
     return im
+
+
+def highlight(decoded):
+    """Blender image of the reflection map that all models share, or None without it."""
+    return image(decoded, "program/highlight", "dirge_highlight") if decoded is not None else None
 
 
 def atlas_image(frames, source, name):
@@ -87,26 +94,37 @@ class _Tree:
 
 MATCAP = "Dirge reflection"
 
+# picture: the map. not_on_opaque: nothing shows where the texture is opaque.
+# coloured: the vertex colours tint the reflection too. normal: mesh attribute to use as normal.
+Reflection = namedtuple("Reflection", "picture strength not_on_opaque coloured normal", defaults=(False, True, None))
 
-def _matcap_group():
-    """Texture coordinates of a reflection: half the normal as seen by the camera, plus a half."""
-    group = bpy.data.node_groups.get(MATCAP)
+
+def _matcap_group(attribute=None):
+    """Texture coordinates of a reflection: half the normal as seen by the camera, plus a half.
+
+    ``attribute``: mesh attribute that holds the normals, instead of those of the mesh."""
+    name = "%s, %s" % (MATCAP, attribute) if attribute else MATCAP
+    group = bpy.data.node_groups.get(name)
     if group:
         return group
-    group = bpy.data.node_groups.new(MATCAP, "ShaderNodeTree")
+    group = bpy.data.node_groups.new(name, "ShaderNodeTree")
     group.interface.new_socket("Vector", in_out="OUTPUT", socket_type="NodeSocketVector")
     nodes, links = group.nodes, group.links
-    geometry = nodes.new("ShaderNodeNewGeometry")
     turn = nodes.new("ShaderNodeVectorTransform")
     turn.vector_type, turn.convert_from, turn.convert_to = "NORMAL", "WORLD", "CAMERA"
+    if attribute:
+        source = nodes.new("ShaderNodeAttribute")
+        source.attribute_name, turn.convert_from = attribute, "OBJECT"
+    else:
+        source = nodes.new("ShaderNodeNewGeometry")
     scale = nodes.new("ShaderNodeVectorMath")
     scale.operation = "MULTIPLY_ADD"
     scale.inputs[1].default_value = 0.5, 0.5, 0.0
     scale.inputs[2].default_value = 0.5, 0.5, 0.0
     out = nodes.new("NodeGroupOutput")
-    for i, node in enumerate((geometry, turn, scale, out)):
+    for i, node in enumerate((source, turn, scale, out)):
         node.location = 200 * i, 0
-    links.new(geometry.outputs["Normal"], turn.inputs[0])
+    links.new(source.outputs["Vector" if attribute else "Normal"], turn.inputs[0])
     links.new(turn.outputs[0], scale.inputs[0])
     links.new(scale.outputs[0], out.inputs[0])
     return group
@@ -119,8 +137,7 @@ def build(name, texture, blend="OPAQUE", shading="LIT", second=None, reflection=
 
     blend: OPAQUE, ALPHA, ADD or SUBTRACT. shading: LIT (Principled) or UNLIT (emission).
     second: picture to fade to with the "Crossfade" value. scroll: add a "Scroll" mapping.
-    reflection: ``(picture, strength, not_on_opaque)``. The texture's alpha masks it; with
-    ``not_on_opaque`` nothing shows where that is opaque.
+    reflection: a ``Reflection``. The texture's alpha masks it.
     alpha_scale: multiply texture alpha (e.g. 255/128 for raw PS2 additive alpha > 0x80).
     alpha_ref: GS alpha-test reference in [0, 2], recorded as custom property metadata.
     flipbook: optional ``(atlas_image, tile_count)`` for ``texanm.tad`` UV frame switching. The
@@ -203,16 +220,16 @@ def build(name, texture, blend="OPAQUE", shading="LIT", second=None, reflection=
         colour, _n = t.mix("MULTIPLY", 1.0, colour, attribute.outputs["Color"], -300, 60)
         alpha = t.math("MULTIPLY", alpha, attribute.outputs["Alpha"], -120, -200, clamp=(blend != "ADD"))
     if reflection is not None:
-        picture, strength, not_on_opaque = reflection
-        material["dirge_reflection"] = float(strength)
-        group = t.add("ShaderNodeGroup", -1120, 420, node_tree=_matcap_group())
-        shine = sample(picture, -900, 480, group.outputs[0]).outputs["Color"]
-        if vertex_colour:
+        strength = float(reflection.strength)
+        material["dirge_reflection"] = strength
+        group = t.add("ShaderNodeGroup", -1120, 420, node_tree=_matcap_group(reflection.normal))
+        shine = sample(reflection.picture, -900, 480, group.outputs[0]).outputs["Color"]
+        if vertex_colour and reflection.coloured:
             shine, _n = t.mix("MULTIPLY", 1.0, shine, attribute.outputs["Color"], -600, 420)
         # Blending by alpha masks the reflection along with the texture; otherwise it has to be done here.
-        amount = t.math("MULTIPLY", 1.0 if blend == "ALPHA" else alpha, float(strength), -300, 620)
+        amount = t.math("MULTIPLY", 1.0 if blend == "ALPHA" else alpha, strength, -300, 620)
         amount.node.label = "Reflection Strength"
-        if not_on_opaque:
+        if reflection.not_on_opaque:
             amount = t.math("MULTIPLY", amount, t.math("LESS_THAN", alpha, 0.999, -300, 780), -120, 620)
         # The console adds what the screen shows, not light.
         shown = [t.add("ShaderNodeGamma", -300, y) for y in (420, 260)]

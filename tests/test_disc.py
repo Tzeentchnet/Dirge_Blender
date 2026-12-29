@@ -77,6 +77,11 @@ def check_level(code):
         st["chains"] += 1
         st["triangles"] += len(c.triangles) + 2 * len(c.quads)
         lo, hi, box = c.positions.min(0), c.positions.max(0), c.box[:8]
+        st["shared map"] += c.extra_pass == level.SHARED_MAP
+        st["own map"] += c.extra_pass == level.OWN_MAP
+        st["normals"] += c.normal is not None
+        if c.normal is not None:
+            st["bad normals"] += bool((np.abs(np.linalg.norm(c.normal, axis=1) - 1) > 0.02).any()) or not c.extra_pass
         st["box fits"] += bool((np.abs(lo - box.min(0)) < 1).all() and (np.abs(hi - box.max(0)) < 1).all())
         if 0 <= c.slot < len(part.textures):
             st["no texture file"] += (code & 0xFFFF0000 | 0xFF00 | part.textures[c.slot]) not in disc()
@@ -148,6 +153,7 @@ class Disc(unittest.TestCase):
     def test_levels(self):
         st = over(check_level, [c for c in self.codes if c >> 24 == 6 and c & 0xFF == 0x12 and c >> 8 & 0xFF < 0x80])
         self.assertGreater(st["parts"], 400)
+        self.assertEqual((st["shared map"], st["own map"], st["normals"], st["bad normals"]), (7, 25, 32, 0), st)
         self.assertEqual((st["problems"], st["no texture file"], st["tracks of no node"]), (0, 0, 0), st)
         self.assertGreater(st["box fits"] / st["chains"], 0.998)
         print(dict(st))

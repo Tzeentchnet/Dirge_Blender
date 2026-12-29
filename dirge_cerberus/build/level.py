@@ -10,6 +10,7 @@ from ..core import level as core
 from . import common, materials
 
 ZONE, CHUNK, NODE = "dirge_zone", "dirge_chunk", "dirge_node"
+NORMAL = "dirge_normal"                # mesh attribute: the direction that a reflecting corner faces
 
 DEFAULTS = {"scale": 0.1, "shading": "UNLIT", "animations": True, "weld": True,
             "environments": True, "occluders": False}
@@ -43,7 +44,7 @@ class Builder:
         """What makes two chains look alike."""
         first = level.textures[chain.slot] if 0 <= chain.slot < len(level.textures) else None
         second = None
-        if (chain.crossfade or chain.extra_pass == 2) and chain.second < len(level.textures):
+        if (chain.crossfade or chain.extra_pass == core.OWN_MAP) and chain.second < len(level.textures):
             second = level.textures[chain.second]
         aref = chain.alpha_ref if chain.blend == core.ALPHA else None
         sort_bucket = chain.sort_bucket if chain.blend != core.OPAQUE else -1
@@ -61,9 +62,16 @@ class Builder:
             if two_sided:
                 name += "_2s"
             if extra_pass:
-                name += "_p2"
+                name += "_env"
             if private:
                 name = "%s_%s" % (name, private)
+            shown = reflection = None
+            if extra_pass == core.SHARED_MAP:
+                shown = materials.highlight(self.catalog.highlight())
+            elif extra_pass == core.OWN_MAP and second is not None:
+                shown, second = self._image(second), None
+            if shown is not None:
+                reflection = materials.Reflection(shown, core.SHINE, coloured=False, normal=NORMAL)
             raw_alpha = blend == core.ADD
             alpha_scale = (255.0 / 128.0) if raw_alpha else 1.0
             alpha_ref = (aref / 128.0) if aref is not None else None
@@ -71,14 +79,14 @@ class Builder:
                 name, self._image(first, raw_alpha=raw_alpha) if first is not None else None,
                 blend, self.options["shading"],
                 second=self._image(second, raw_alpha=raw_alpha) if second is not None else None,
-                two_sided=two_sided, scroll=private is not None,
+                reflection=reflection, two_sided=two_sided, scroll=private is not None,
                 alpha_scale=alpha_scale, alpha_ref=alpha_ref)
             if sort_bucket >= 0:
                 mat["dirge_sort_bucket"] = int(sort_bucket)
             if extra_pass:
                 mat["dirge_extra_pass"] = int(extra_pass)
-                if second is not None:
-                    mat["dirge_second_texture"] = int(second)
+                if key[1] is not None:
+                    mat["dirge_second_texture"] = int(key[1])
             self._materials[key, private] = mat
         return self._materials[key, private]
 
@@ -89,12 +97,13 @@ class Builder:
         if not chains:
             return None
         made, used = {}, 0
-        positions, uv, colour, tris, quads, tri_mat, quad_mat = [], [], [], [], [], [], []
+        positions, uv, colour, normal, tris, quads, tri_mat, quad_mat = [], [], [], [], [], [], [], []
         for c in chains:
             slot = made.setdefault(self._key(level, c), len(made))
             positions.append(c.positions)
             uv.append(c.uv)
             colour.append(c.colour)
+            normal.append(c.normal if c.normal is not None else np.zeros((len(c.positions), 3)))
             tris.append(c.triangles + used)
             quads.append(c.quads + used)
             tri_mat.append(np.full(len(c.triangles), slot))
@@ -127,6 +136,10 @@ class Builder:
         corners = np.concatenate([tris.ravel(), quads.ravel()])
         mesh = common.new_mesh(name, common.points(positions, self.scale), blocks,
                                uv[corners], colour[corners], np.concatenate([tri_mat, quad_mat]))
+        if any(c.normal is not None for c in chains):
+            # Blender's custom normals would change the shading of the rest of the mesh as well.
+            layer = mesh.attributes.new(NORMAL, "FLOAT_VECTOR", "CORNER")
+            layer.data.foreach_set("vector", common.points(np.concatenate(normal)[corners]).astype(np.float32).ravel())
         for key in made:
             mesh.materials.append(self._material(key, private))
         return mesh

@@ -512,6 +512,7 @@ class Reflections(Case):
         # The glasses have 192.
         self.assertEqual(maps("n014"), {(192, "dirge_highlight"), (42, "dirge_highlight"), (48, "envmap2"), (80, "envmap1")})
         self.assertEqual({name for _strength, name in maps("m000")}, {"dirge_highlight"})     # one picture for both
+        self.addCleanup(session.close)                     # the other tests need it again
         for key in ("n014", "m000"):
             session.current()._highlight = None            # as with a folder that lacks the program
             bpy.ops.dirge.import_character(source=ISO, key=key)
@@ -531,13 +532,15 @@ class Reflections(Case):
         corner = picture("corner", [[0, 0, 0, 128], [*turned, 128]], [[0, 0, 0, 128]] * 2)
         up_right = np.array([1.0, 1, 1]) / 3 ** 0.5
         cases = (   # texture, reflection, vertex colour, normal, expected
-            (half, (even, 0.4, False), 1.0, None, base + shine * 0.4 * 0.5),
-            (solid, (even, 0.4, False), 1.0, None, base + shine * 0.4),
-            (plain, (even, 1.0, False), 1.0, None, base),
+            (half, (even, 0.4), 1.0, None, base + shine * 0.4 * 0.5),
+            (solid, (even, 0.4), 1.0, None, base + shine * 0.4),
+            (plain, (even, 1.0), 1.0, None, base),
             (half, (even, 1.0, True), 1.0, None, base + shine * 0.5),
             (solid, (even, 1.0, True), 1.0, None, base),
-            (solid, (even, 0.4, False), 0.5, None, (base + shine * 0.4) * 0.5),
-            (solid, (corner, 1.0, False), 1.0, up_right, base + turned))
+            (solid, (even, 0.4), 0.5, None, (base + shine * 0.4) * 0.5),
+            (solid, (even, 0.4, False, False), 0.5, None, base * 0.5 + shine * 0.4),
+            (solid, (corner, 1.0), 1.0, up_right, base + turned),
+            (solid, (corner, 1.0, False, True, "own"), 1.0, None, base + turned))
         scene = bpy.context.scene
         for i, (surface, reflection, grey, normal, _expected) in enumerate(cases):
             mesh = bpy.data.meshes.new("quad")
@@ -545,9 +548,11 @@ class Reflections(Case):
             mesh.uv_layers.new(name="UVMap")
             mesh.color_attributes.new("Color", "FLOAT_COLOR", "CORNER").data.foreach_set(
                 "color", [*[grey ** 2.2] * 3, 1.0] * 4)
+            mesh.attributes.new("own", "FLOAT_VECTOR", "CORNER").data.foreach_set("vector", [*up_right] * 4)
             if normal is not None:
                 mesh.normals_split_custom_set([normal] * 4)
-            mesh.materials.append(materials.build("quad", surface, shading="UNLIT", reflection=reflection))
+            mesh.materials.append(materials.build("quad", surface, shading="UNLIT",
+                                                  reflection=materials.Reflection(*reflection)))
             scene.collection.objects.link(bpy.data.objects.new("quad", mesh))
         camera = bpy.data.objects.new("camera", bpy.data.cameras.new("camera"))
         scene.collection.objects.link(camera)
@@ -579,6 +584,35 @@ class Levels(Case):
             for n in m.node_tree.nodes:
                 if n.type == "TEX_IMAGE":
                     self.assertIsNotNone(n.image)
+
+    def test_puddles(self):
+        """The puddles of Edge reflect the sky, each corner by its own normal."""
+        for zone, part, count, picture in ((131, 5, 5, "z131_7e"), (200, 3, 2, "dirge_highlight")):
+            with self.subTest(zone=zone):
+                self.setUp()
+                bpy.ops.dirge.import_level(zone=zone, parts=str(part))
+                level = session.current().level(zone, part)[0]
+                shiny = [c for c in level.static if c.extra_pass]
+                self.assertEqual(len(shiny), count)
+                for m in (m for m in bpy.data.materials if "dirge_reflection" in m):
+                    self.assertEqual(m["dirge_reflection"], 0.5)
+                    self.assertIn(picture, [n.image.name for n in m.node_tree.nodes if n.type == "TEX_IMAGE"])
+                    self.assertNotIn("Crossfade", m.node_tree.nodes)
+                points = np.concatenate([common.points(c.positions, 0.1) for c in shiny])
+                normals = np.concatenate([common.points(c.normal) for c in shiny])
+                corners = 0
+                for mesh in {o.data for o in bpy.data.objects if o.type == "MESH"}:
+                    self.assertNotIn("custom_normal", mesh.attributes)          # would change the shading elsewhere
+                    self.assertEqual("dirge_normal" in mesh.attributes, any("dirge_reflection" in m for m in mesh.materials))
+                    for f in (f for f in mesh.polygons if "dirge_reflection" in mesh.materials[f.material_index]):
+                        for i in f.loop_indices:
+                            corners += 1
+                            at = np.abs(points - mesh.vertices[mesh.loops[i].vertex_index].co).max(1) < 4e-3
+                            got = mesh.attributes["dirge_normal"].data[i].vector
+                            self.assertLess(np.abs(normals[at] - got).max(1).min(), 1e-3)
+                            if mesh.materials[f.material_index].use_backface_culling:
+                                self.assertGreater(got @ f.normal, 0)
+                self.assertGreater(corners, 30)
 
     def test_collision(self):
         for zone in (128, 146):                                # the second repeats a face

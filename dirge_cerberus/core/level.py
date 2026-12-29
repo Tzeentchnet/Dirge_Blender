@@ -13,6 +13,9 @@ PACKET = b"\x04\x04\x00\x01"           # STCYCL CL 4, WL 4: starts every drawing
 
 OPAQUE, ALPHA, ADD, SUBTRACT = "OPAQUE", "ALPHA", "ADD", "SUBTRACT"
 FLAG_TWO_SIDED, FLAG_BLENDED, FLAG_CROSSFADE = 0x01, 0x02, 0x100
+SHARED_MAP, OWN_MAP = 1, 2             # ``extra_pass``: reflects the map all models share, or ``second``
+SHINE = 0.5                            # strength of the reflections
+NORMALS = 5                            # where a packet puts its normals; only reflecting objects have any
 ALWAYS = 0x80                          # visibility groups from here on are never hidden
 ENV_OFF, ENV_STRIDE, ENV_SLOTS = 0x24, 0xC4, 32
 MIN_ENV_VERSION = 4                    # FUN_0026afe8 skips env table for BMD version <= 3
@@ -55,9 +58,10 @@ class Chain:
     """A run of triangles and quads with one material.
 
     Faces wind counter-clockwise seen from their visible side (the game itself draws the
-    clockwise side). ``quads`` start on the diagonal the game splits them along."""
+    clockwise side). ``quads`` start on the diagonal the game splits them along.
+    ``normal`` is None for objects without a reflection."""
     __slots__ = ("offset", "slot", "second", "flags", "bucket", "alpha_ref", "extra_pass",
-                 "group", "environment", "two_sided", "positions", "uv", "colour",
+                 "group", "environment", "two_sided", "positions", "uv", "colour", "normal",
                  "triangles", "quads", "box")
 
     @property
@@ -99,11 +103,11 @@ def _chain(buf, base, offset, problems):
     c.two_sided = bool(c.flags & FLAG_TWO_SIDED)
     c.box = np.frombuffer(buf, "<f4", 36, at).reshape(9, 4)[:, :3].astype(float)
 
-    positions, uvs, colours, tris, quads = [], [], [], [], []
+    positions, uvs, colours, normals, tris, quads = [], [], [], [], [], []
     used, p = 0, at + 0xB0
     while buf[p:p + 4] == PACKET:
         listed, mode, row, sided = False, 0, np.zeros(4, int), 0
-        pos = uv = col = floats = None
+        pos = uv = col = normal = floats = None
         stop = None
         for cmd, u in vif.walk(buf, p, len(buf), dma_tags=False):
             if cmd == vif.STMOD:
@@ -124,6 +128,8 @@ def _chain(buf, base, offset, problems):
                         pos = np.cumsum(pos, 0) + row[:3]
                     elif mode == 1:
                         pos = pos + row[:3]
+                elif u.components == 4 and u.bits == 8 and u.address == NORMALS:
+                    normal = u.data[:, :3]
                 elif u.components == 4 and u.bits == 8:
                     col = u.data.view(np.uint8)
                 elif u.components == 2:
@@ -141,6 +147,8 @@ def _chain(buf, base, offset, problems):
         positions.append(pos)
         uvs.append(uv)
         colours.append(col)
+        if normal is not None and len(normal) == n:
+            normals.append(normal)
         c.two_sided |= bool(sided & 0x20)
         if listed:
             tris.append(np.arange(n - n % 3).reshape(-1, 3)[:, ::-1] + used)
@@ -158,6 +166,7 @@ def _chain(buf, base, offset, problems):
     c.positions = np.concatenate(positions) * POSITION_SCALE if positions else np.zeros((0, 3))
     c.uv = np.concatenate(uvs) * UV_SCALE if uvs else np.zeros((0, 2))
     c.colour = np.concatenate(colours) / 128.0 if colours else np.zeros((0, 4))
+    c.normal = np.concatenate(normals) / 127.0 if normals and len(normals) == len(positions) else None
     c.triangles = np.concatenate(tris) if tris else np.zeros((0, 3), int)
     c.quads = np.concatenate(quads) if quads else np.zeros((0, 4), int)
     return c

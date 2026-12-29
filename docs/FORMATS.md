@@ -292,6 +292,10 @@ reflection use it, mostly those of weapons.
 In the program (US release) the setup is at 0x5af998, the matrix at 0x5b10f0, and the VU1 code at 0x467a94. The second drawing uses
 `ALPHA` 0x58 = Cs × Ad + Cd. Flag 0x20 would fade to the map (0x54), but nothing on the disc uses it.
 
+32 objects of the levels have a reflection too: 25 puddles in Edge (zone 131), which show a cloudy sky, and 7 objects in the online test
+map (zone 200). The formula is the same, but the strength is always 0.5 (colour 64 of 128) and neither light nor vertex colour tints the map.
+The second drawing is set up at 0x265AAC and uses entry 6 (instruction 799) of the VU1 code at 0x461EC4.
+
 ### Front and back
 
 **The visible side is clockwise**, as in levels, and the back is never drawn. No flag says so, but the data does:
@@ -413,8 +417,9 @@ at +0xC8. The mesh's u32 at +8 points to the list of draw objects.
 | +0x98 | s16 | Texture slot, −1 = none |
 | +0xA4 | u32 | Its own offset; a handy check |
 | +0xA8 | u8 | Alpha reference |
+| +0xA9 | u8 | Reflection: 0 none, 1 the map that all models share, 2 the second texture |
 | +0xAA | u8 | Visibility group; scripts can hide groups below 0x80 |
-| +0xAB | u8 | Second texture slot |
+| +0xAB | u8 | Second texture slot, to fade to or to reflect |
 | +0xB0 | | Packets |
 
 Blend modes: 0 normal transparency (`ALPHA 0x44`, `TEST 0x5300b | (aref << 4)`), 1 additive (`ALPHA 0x48`, `TEST 0x51001`),
@@ -429,8 +434,9 @@ A packet starts with the word `0x01000404` and ends with `MSCNT`. If another pac
 | V4-32 × 2 | The u16 at +0x0C has bit 0x20 = two-sided. The u32 at +0x14 has bit 0x8000 = triangle list |
 | V3-16 | Positions / 16. With `STMOD 2` each value adds to the previous one, starting from `STROW` |
 | V3-32 | Positions / 16 as 32-bit integers, for pieces too large for 16 bits |
-| V4-8 | Colour, 128 = neutral. The lighting is baked into it |
+| V4-8, address 3 | Colour, 128 = neutral. The lighting is baked into it |
 | V2-16 | Texture coordinates / 4096 |
+| V4-8, address 5 | Normal, s8[3] / 127. Only in objects with a reflection |
 
 Without the list bit, every 4 vertices form a quad of the triangles (0,1,2) and (2,1,3). It is not a continuous strip. In the oldest
 version, packets with V2-32 coordinates hold plain floats for both positions and texture coordinates.
@@ -486,7 +492,6 @@ Compared with the formulas above, bones in Blender 5.2 differ by less than 0.001
 Simplified on purpose:
 
 - Texture alpha above 0x80 is cut off at opaque.
-- The second drawing pass of 32 level objects is ignored.
 
 ## 12. Where this differs from published notes
 
@@ -529,7 +534,7 @@ Implemented in `dirge_cerberus/core/`:
 - `mod` v0x12+ / v0x13 clip trailer event payload layout (`FUN_005aed98` / `FUN_005ae738`; `z128` clips are `v0x10`).
 - Which model a cutscene clip belongs to without parsing encrypted `ev####` bytecode (`load_l`/`loadmotion_l`/`setmotion`).
 - Character names: encrypted in disc text-bins/scripts. The names in the add-on were given by looking at the models.
-- `cid` sub-tree 3 (tag-3 nodes), full surface-mask bit meanings, BMD `+0xa9` second-pass draws, and `eib` type-1 boxes.
+- `cid` sub-tree 3 (tag-3 nodes), full surface-mask bit meanings, and `eib` type-1 boxes.
 
 ## Sources
 
