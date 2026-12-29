@@ -136,6 +136,56 @@ class TestTad(unittest.TestCase):
         np.testing.assert_array_equal(frames[1][0, 0], [255, 0, 0, 0x80])
         np.testing.assert_array_equal(frames[2][1, 1], [0, 255, 0, 0x80])
 
+    def test_steps(self):
+        def anim(frames, *ends):
+            return tad.TexAnim("a", 0, 1, 0, 0, 1, 1, frames, 0, 0, [tad.TexAnimKey(0, 0, e) for e in ends])
+
+        for a, expected in ((anim(20, 8, 16), [(0, 0), (8, 1), (16, 0)]), (anim(16, 8, 16), [(0, 0), (8, 1)]),
+                            (anim(5, 5), [(0, 0)]), (anim(0, 1), [(0, 0)])):
+            self.assertEqual(tad.steps(a), expected)
+            for tick in range(a.frames):
+                self.assertEqual([k for start, k in expected if start <= tick][-1], a.key_at(tick))
+
+    def test_together(self):
+        def anim(name, dx, frames=10):
+            return tad.TexAnim(name, 0, 1, dx, 0, 4, 4, frames, 1, 2, [tad.TexAnimKey(0, 0, frames)])
+
+        def names(*anims):
+            return [[a.name for a in g] for g in tad.together(anims)]
+
+        self.assertEqual(names(anim("@_eye", 0), anim("1_clo", 0), anim("@_eye2", 4), anim("1_clo2", 4)),
+                         [["@_eye", "@_eye2"], ["1_clo", "1_clo2"]])
+        self.assertEqual(names(anim("anim1", 0), anim("anim2", 3)), [["anim1"], ["anim2"]])      # same place
+        self.assertEqual(names(anim("anim1", 0), anim("anim2", 4, 11)), [["anim1"], ["anim2"]])  # other time
+        self.assertEqual(names(anim("eye", 0), anim("ang", 4)), [["eye"], ["ang"]])
+
+    def test_face(self):
+        """Pictures 1 to 6 of the source are plain fields. Two eyes of 2 x 2 lie at (0, 0) and (2, 0)."""
+        grey = np.repeat(np.array([100, 110, 160, 200, 203, 150, 180], np.uint8)[:, None], 4, 1)
+        src = _make_rst_8bit(14, 2, np.tile(np.repeat(np.arange(7), 2), (2, 1)), grey[::-1])
+        dst = _make_rst_8bit(4, 4, np.zeros((4, 4), np.uint8), grey)
+        txd = _make_rfd("tex", [("src", "rst", src), ("dst", "rst", dst)])
+        table = types.SimpleNamespace(slot_of_entry={1: 5}.get, image=lambda slot: texture.Raster(
+            txd, list(tad.container.parse(txd))[1]).decode() if slot == 5 else None)
+
+        def anim(name, dx, *pictures, entry=1):
+            return tad.TexAnim(name, 0, entry, dx, 0, 2, 2, 8 * len(pictures), 4, 6,
+                               [tad.TexAnimKey(2 * p, 0, 8 * (i + 1)) for i, p in enumerate(pictures)])
+
+        face = tad.load_face([anim("other", 0, 1, entry=2), anim("@_eye", 0, 1, 2, 4), anim("@_eye2", 2, 1, 2, 4),
+                              anim("1_clo", 0, 3), anim("1_clo2", 2, 3), anim("ang", 0, 5)], txd, table)
+        self.assertEqual(face.entry, 1)
+        self.assertEqual([[a.name for a in r.anims] for r in face.runs], [["@_eye", "@_eye2"], ["1_clo", "1_clo2"], ["ang"]])
+        self.assertEqual([t[0, :, 0].tolist() for t in face.tiles],
+                         [[100] * 4, [110] * 4, [160] * 4, [203] * 4, [200] * 4, [150, 150, 100, 100]])
+        self.assertEqual(face.runs[0].steps, [(0, 1), (8, 2), (16, 3)])
+        # The blink begins with nearly the neutral face and ends with nearly the picture for closed eyes.
+        self.assertEqual(face.stands_for, {0: 0, 1: 0, 2: 2, 3: 4, 4: 4, 5: 5})
+        self.assertEqual([(p.run.name, p.key, p.tile, p.farthest) for p in face.pictures],
+                         [("1_clo", 0, 4, True), ("ang", 0, 5, True), ("eye", 1, 2, False)])
+        self.assertIsNone(tad.load_face([anim("other", 0, 1, entry=2)], txd, table))
+        self.assertIsNone(tad.load_face([], txd, table))
+
 
 class TestTextureEnhancements(unittest.TestCase):
     def test_raw_alpha_and_mips(self):

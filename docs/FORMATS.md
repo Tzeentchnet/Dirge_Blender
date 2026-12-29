@@ -487,7 +487,10 @@ Implemented in `dirge_cerberus/core/`:
   `+0` src/`+1` dst texture entry index, `+4` dst `(x, y)`, `+8` `(w, h)`, `+0xc` frames, `+0xe` key count, `+0x10` name
   (`@` prefix = autoplay), `+0x18/+0x1a` random wait range, `+0x20` keys `{s16 sx, sy, end_frame, pad}`. GS local→local
   index copy uses the target entry's CLUT. Frames and waits count 60 Hz ticks. The texture is uploaded afresh for every draw and nothing
-  is copied during a wait, so the untouched picture shows then (`FUN_005aa9e8`, `FUN_005aa838`). Imported as packed horizontal flipbook atlases with stepped `CONSTANT` actions.
+  is copied during a wait, so the untouched picture shows then (`FUN_005aa9e8`, `FUN_005aa838`).
+  The game starts every animation whose name begins with the requested one (`FUN_00414210`), which is how Cid (`n003`) blinks with two
+  separate eyes, `@_eye` and `@_eye2`. All 60 models with animations change one texture only. It is imported as an atlas of all its pictures;
+  the property `dirge_expression` of the armature data picks one (its place in the atlas + 1), or 0 for the autoplay animation.
 - **Collision (`cid`) and streaming boxes (`eib`) (`06ZZCC11`, `core/collision.py`)**: CID v2 inline quad-soup and v9–v19
   four sub-trees (`+0x38` walk mesh + primitives, `+0x58` raycast/vis, `+0x78` prop primitives, `+0x98` nearest/light-2).
   Tag-0 faces carry walk-mesh flags (`+0x04`), footstep material (`+0x06`), and 4 edge neighbour pointers (`+0x10`).

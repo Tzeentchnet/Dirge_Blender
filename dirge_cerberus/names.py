@@ -106,6 +106,23 @@ SCENE_SUFFIXES = {
 }
 
 
+# Texture animations, by what their pictures show.
+BLINK, ANIMATION = "Blink", "Animation"
+EXPRESSIONS = {
+    "eye": BLINK, "re_eye": BLINK, "eye_clo": "Eyes Closed", "e_close": "Eyes Closed", "1_clo": "Eyes Closed",
+    "ang": "Angry", "ikari_c": "Angry, Eyes Closed", "ang2_clo": "Angry, Eyes Closed", "anim1": "Frown",
+    "event01": "Alarmed", "ugu": "Pained", "smile": "Smile", "0_right": "Look Right",
+}
+FACELESS = "e063 g000 n051"            # lights and machinery that change
+
+
+def expression(key, name):
+    """Label of a texture animation, or of its picture when it has only one."""
+    if key in FACELESS.split():
+        return ANIMATION
+    return EXPRESSIONS.get(name) or name.replace("_", " ").strip().capitalize()
+
+
 def scene_suffix(key):
     return next((s for s, keys in SCENE_SUFFIXES.items() if key in keys.split()), "")
 

@@ -7,6 +7,7 @@ TXD container (``FUN_005a8850`` setup, ``FUN_00414290`` / ``FUN_00414568`` copy,
 ``FUN_005aa838`` advance). Because the copy moves palette indices, the source patch
 is coloured by the target entry's CLUT.
 """
+import re
 import struct
 
 import numpy as np
@@ -14,6 +15,7 @@ import numpy as np
 from . import container, gs, texture
 
 EXT = "tad"
+ALIKE = 0.2            # pictures that differ less look the same; 1 is the largest change of an animation
 
 
 class TadError(Exception):
@@ -185,3 +187,121 @@ def compose_frames(anim, dst_rgba, src_rgba):
         return []
     return [compose_state([anim], dst_rgba, {(anim.src_entry, anim.dst_entry): src_rgba}, ((0, k),))
             for k in range(len(anim.keys))]
+
+
+# -- expressions ---------------------------------------------------------------
+
+def steps(anim):
+    """[(tick, key index)]: when the pictures of one run start, in 60ths of a second."""
+    ends = [k.end_frame for k in anim.keys]
+    out = {0: 0}
+    out.update((end, i + 1) for i, end in enumerate(ends[:-1]))
+    out.setdefault(ends[-1], 0)                            # past the last key, key 0 shows again
+    return sorted((tick, k) for tick, k in out.items() if tick < max(anim.frames, 1))
+
+
+def _family(name):
+    number = re.match(r"\d+(?=_)", name)
+    return number.group() if number else name.rstrip("0123456789")
+
+
+def together(anims):
+    """Groups of animations that run as one, such as ``@_eye`` and ``@_eye2`` for the two eyes.
+
+    A script starts every animation whose name begins with what it asks for (``FUN_00414210``).
+    Those that also keep the same time and change different places of a texture are one."""
+    def time(a):
+        return a.dst_entry, a.frames, a.wait_min, a.wait_max, [k.end_frame for k in a.keys]
+
+    def apart(a, b):
+        return (a.dx + a.width <= b.dx or b.dx + b.width <= a.dx
+                or a.dy + a.height <= b.dy or b.dy + b.height <= a.dy)
+
+    groups = []
+    for a in anims:
+        for g in groups:
+            if _family(a.name) == _family(g[0].name) and time(a) == time(g[0]) and all(apart(a, b) for b in g):
+                g.append(a)
+                break
+        else:
+            groups.append([a])
+    return groups
+
+
+class Run:
+    """Animations that run together. ``steps`` lists (tick, tile of the face)."""
+    __slots__ = ("name", "anims", "autoplay", "frames", "wait_min", "wait_max", "steps")
+
+    def __init__(self, group, tiles):
+        first, self.anims = group[0], group
+        self.name, self.autoplay = first.name.lstrip("@_"), first.autoplay
+        self.frames, self.wait_min, self.wait_max = first.frames, first.wait_min, first.wait_max
+        self.steps = [(tick, tiles[k]) for tick, k in steps(first)]
+
+
+class Picture:
+    """A picture worth choosing: key number ``key`` of a run. ``farthest``: no other picture of
+    that run differs more from the untouched one, which means closed eyes in a blink."""
+    __slots__ = ("run", "key", "tile", "farthest")
+
+    def __init__(self, run, key, tile, farthest):
+        self.run, self.key, self.tile, self.farthest = run, key, tile, farthest
+
+
+class Face:
+    """Everything the animations of a model do to its texture ``entry``.
+
+    ``tiles`` are whole pictures (uint8 [H, W, 4]), the first one untouched. ``pictures`` leaves
+    out those that look like another one; ``stands_for`` maps every tile to the one listed."""
+    __slots__ = ("entry", "tiles", "runs", "pictures", "stands_for")
+
+
+def load_face(anims, tex_buf, table):
+    """:class:`Face` for the animations of a model, or None. All models of the game animate a
+    single texture; animations of any other one are left out."""
+    anims = [a for a in anims if a.keys and table.slot_of_entry(a.dst_entry) is not None]
+    if not anims:
+        return None
+    face = Face()
+    face.entry = anims[0].dst_entry
+    base = table.image(table.slot_of_entry(face.entry))
+    sources = {}
+    for entry in {a.src_entry for a in anims}:
+        image = decode_source_for_target(tex_buf, entry, face.entry)
+        if image is not None:
+            sources[entry, face.entry] = image.rgba
+    anims = [a for a in anims if (a.src_entry, a.dst_entry) in sources]
+    if base is None or not anims:
+        return None
+    face.tiles, face.runs, found = [base.rgba], [], []
+    known = {base.rgba.tobytes(): 0}
+    for group in together(anims):
+        tiles = []
+        for i in range(len(group[0].keys)):
+            picture = compose_state(group, base.rgba, sources, [(member, i) for member in range(len(group))])
+            tiles.append(known.setdefault(picture.tobytes(), len(face.tiles)))
+            if tiles[-1] == len(face.tiles):
+                face.tiles.append(picture)
+        face.runs.append(Run(group, tiles))
+        found.append((face.runs[-1], tiles))
+
+    def difference(a, b):
+        return int(np.abs(face.tiles[a].astype(int) - face.tiles[b]).sum())
+
+    # Single pictures have telling names, so they come first, and closed eyes before the rest.
+    found.sort(key=lambda f: (len(f[1]) > 1, "clo" not in f[0].name))
+    face.pictures, face.stands_for = [], {0: 0}
+    for run, tiles in found:
+        far = max(tiles, key=lambda t: difference(t, 0))
+        for i, tile in enumerate(tiles):
+            if tile in face.stands_for:
+                continue
+            change = difference(tile, 0) / difference(far, 0)
+            near = min(face.stands_for.values(), key=lambda t: difference(tile, t))
+            if i == 0 and len(tiles) > 1 and change < 0.5:
+                near = 0                                   # a blink begins with open eyes in other shades
+            elif difference(tile, near) >= ALIKE * difference(far, 0):
+                near = tile
+                face.pictures.append(Picture(run, i, tile, tile == far))
+            face.stands_for[tile] = near
+    return face

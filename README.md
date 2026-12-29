@@ -69,6 +69,21 @@ between them in the Action Editor. The buttons above the list choose where clips
   character come first, and others may look wrong. The first use reads all scenes, which takes a few seconds.
 - *Same Skeleton*: clips of other models, for example of one soldier for another.
 
+**Expressions.** Most characters whose faces move blink by themselves. While one is active, the *Expressions* panel of the Dirge tab
+offers the other pictures of its eyes too, such as closed, angry or smiling ones:
+
+- A button shows an expression and keys it at the current frame. It holds until the next key. The first key also counts for all frames
+  before it. Turn *Insert Keys* off to look without keying.
+- *Blink* and the other buttons with a play symbol key a whole animation from the current frame on. The expression from before returns at its end.
+- *Automatic* is the blinking from the game, *Neutral* the face without any.
+- *Remove Key* takes away the key at the current frame.
+
+The expression is one number on the armature data, `dirge_expression`, with an action of its own. The face therefore keeps its keys when you
+switch the body to another clip, and the keys can be moved in the Dope Sheet and work without the add-on. Which expressions there are
+depends on the character: many can only close their eyes.
+
+![Close-ups of Shelke, blinking, angry and with closed eyes, and of Shelke as a child, blinking and smiling](docs/images/shelke_expressions.webp)
+
 **Levels.** Choose a zone and its parts. Moving pieces that a script starts in the game, such as doors, get a muted NLA track: unmute it to
 play the movement. Objects named `..._group` + number are pieces that the game shows only at certain times.
 
@@ -96,6 +111,8 @@ Levels are imported *Unlit*, because their light is baked into the vertex colour
 import bpy
 bpy.ops.dirge.import_character(source="C:/games/dirge.iso", key="p000", names="h_wk,h_rn")
 bpy.ops.dirge.import_animation(clip_source="SCENES", clips="ALL")   # for the active model
+bpy.ops.dirge.key_expression(name="Angry", frame=20)                # for the active model
+bpy.ops.dirge.play_expression(name="Blink", frame=40, repeat=2)
 bpy.ops.dirge.import_level(zone=128, parts="0,3")                   # empty parts = all
 ```
 
@@ -105,7 +122,7 @@ bpy.ops.dirge.import_level(zone=128, parts="0,3")                   # empty part
 - Names were given by looking at the models, because the game keeps them encrypted. Unclear ones only have a number.
 - Capes and fur follow the animated bones. *Bake Cloth Simulation* adds the game's short cloth movement at the start of a clip as shape keys, which follow whichever action the armature plays. With *Merge Seams*, both sides of a cape move as one. The movement that starts when the character turns is not baked. The vertex group `dirge_cloth_pin` marks the fixed points, for use with Blender's own cloth.
 - Reflections are an approximation (exact SMD env-map UV math is still open).
-- *Texture Animations* (`texanm.tad`) import one packed flipbook atlas per target material slot (preferring `@` autoplay tracks such as blinks). The game waits for a random time between blinks; the import always waits for the average.
+- *Texture Animations* (`texanm.tad`) bring blinks and expressions, which are pictures of the eyes. The game waits for a random time between blinks; the import always waits for the average. Which expression a cutscene shows at what time is not imported. The names of the expressions were given by looking at them.
 - Collision/walk meshes (`cid`), area-streaming boxes (`eib`), BMD occluder quads, environment light/fog metadata, and stage placements (`06ZZ0001`) can be imported via the Levels panel or `bpy.ops.dirge.import_collision` / `bpy.ops.dirge.import_stage`.
 - Effects, sound playback, and `mod` v0x12+ trailer events are not imported.
 

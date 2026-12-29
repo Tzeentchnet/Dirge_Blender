@@ -16,7 +16,7 @@ ISO = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else os.environ.get
 
 import dirge_cerberus                                      # noqa: E402
 from dirge_cerberus import session                         # noqa: E402
-from dirge_cerberus.build import character, common         # noqa: E402
+from dirge_cerberus.build import character, common, expression      # noqa: E402
 from dirge_cerberus.core import cloth, skeleton, smd, tad, texture     # noqa: E402
 
 
@@ -203,17 +203,137 @@ class Characters(Case):
         bpy.ops.dirge.import_character(key="p000")
         material = next(m for m in bpy.data.materials if m.get("dirge_tad_name") == blink.name)
         curve = material.node_tree.animation_data.action.layers[0].strips[0].channelbags[0].fcurves[0]
+        atlas = next(n.image for n in material.node_tree.nodes if n.type == "TEX_IMAGE" and "dirge_atlas_frames" in n.image)
+        plain = texture.MaterialTable(catalog.textures(owner), 0).image(int(atlas["dirge_source"].split("/")[-1]))
+        width, height = plain.size
+        self.assertEqual(tuple(atlas.size), (width * atlas["dirge_atlas_frames"], height))
+        got = np.empty(4 * atlas.size[0] * height, np.float32)
+        atlas.pixels.foreach_get(got)
+        tiles = np.split(got.reshape(height, -1, 4), atlas["dirge_atlas_frames"], axis=1)
+        source = tad.decode_source_for_target(catalog.textures(owner), blink.src_entry, blink.dst_entry)
+        expected = tad.compose_frames(blink, plain.rgba, source.rgba) + [plain.rgba]
+        scale = plain.rgba_float()[::-1, :, 3].max() / plain.rgba[..., 3].max()
         period = blink.frames + (blink.wait_min + blink.wait_max) // 2
         for tick in range(2 * period + 5):
             at = tick % period
-            self.assertEqual(curve.evaluate(1.1 + tick / 2), blink.key_at(at) + 1 if at < blink.frames else 0, tick)
-        atlas = next(n.image for n in material.node_tree.nodes if n.type == "TEX_IMAGE" and "dirge_atlas_frames" in n.image)
-        plain = texture.MaterialTable(catalog.textures(owner), 0).image(int(atlas["dirge_source"].split("/")[-2]))
-        width, height = plain.size
-        self.assertEqual(tuple(atlas.size), (width * (len(blink.keys) + 1), height))
-        got = np.empty(4 * atlas.size[0] * height, np.float32)
+            tile = tiles[round(curve.evaluate(1.1 + tick / 2))][::-1]
+            picture = expected[blink.key_at(at) if at < blink.frames else -1]
+            np.testing.assert_allclose(tile[..., :3], picture[..., :3] / 255, atol=1 / 255, err_msg=str(tick))
+            np.testing.assert_allclose(tile[..., 3], picture[..., 3] * scale, atol=1 / 255)
+
+    def tile(self, key):
+        """Tile that the material of the eyes shows now, worked out from its nodes at u = 0.25."""
+        tree = next(m for m in bpy.data.materials if "dirge_tad_name" in m and m.name.startswith(key)).evaluated_get(
+            bpy.context.evaluated_depsgraph_get()).node_tree
+
+        def value(socket):
+            if not socket.is_linked:
+                return socket.default_value
+            node = socket.links[0].from_node
+            if node.type == "SEPARATE_XYZ" or node.type == "SEPXYZ":
+                return 0.25
+            if node.type == "VALUE":
+                return node.outputs[0].default_value
+            inputs = {s.identifier: value(s) for s in node.inputs if s.enabled}
+            if node.type == "MIX":
+                factor = min(max(inputs["Factor_Float"], 0), 1)
+                return (1 - factor) * inputs["A_Float"] + factor * inputs["B_Float"]
+            first, second = list(inputs.values())[:2]
+            return {"ADD": first + second, "SUBTRACT": first - second, "MULTIPLY": first * second,
+                    "WRAP": first}[node.operation]
+
+        picture = next(n for n in tree.nodes if n.type == "TEX_IMAGE" and "dirge_atlas_frames" in n.image)
+        place = value(picture.inputs[0].links[0].from_node.inputs[0]) * picture.image["dirge_atlas_frames"] - 0.25
+        self.assertAlmostEqual(place, round(place), 4)
+        return round(place)
+
+    def shown(self, armature, frames):
+        """{frame: label of the expression} where it changes."""
+        labels = {number: label for _name, label, _description, number in expression.choices(armature)}
+        out, last = {}, None
+        for frame in frames:
+            bpy.context.scene.frame_set(frame)
+            number = armature.evaluated_get(bpy.context.evaluated_depsgraph_get()).data[expression.EXPRESSION]
+            if number:
+                self.assertEqual(self.tile(armature[character.CHARACTER]), number - 1)
+            if number != last:
+                out[frame] = labels[number]
+            last = number
+        return out
+
+    def test_expressions(self):
+        bpy.ops.dirge.import_character(key="n012")
+        armature = bpy.context.active_object
+        self.assertEqual([c[:2] for c in expression.choices(armature)], [
+            ("auto", "Automatic"), ("neutral", "Neutral"), ("eye_clo", "Eyes Closed"), ("ang", "Angry"),
+            ("ikari_c", "Angry, Eyes Closed"), ("eye_2", "Eyes Half Closed")])
+        self.assertEqual([r["label"] for r in expression.runs(armature)], ["Blink"])
+        bpy.context.scene.frame_set(1)
+        seen = set()
+        for name, label, _description, number in expression.choices(armature):
+            self.assertEqual(bpy.ops.dirge.key_expression(name=name, insert=False), {"FINISHED"})
+            self.assertEqual(armature.data[expression.EXPRESSION], number, label)
+            seen.add(self.tile("n012"))
+        self.assertEqual(len(seen), 6)                     # frame 1 begins with a blink
+        self.assertIsNone(armature.data.animation_data)
+        with self.assertRaisesRegex(RuntimeError, "There are: Automatic; Neutral;"):
+            bpy.ops.dirge.key_expression(name="Happy")
+
+    def test_expression_keys(self):
+        bpy.ops.dirge.import_character(key="n012")
+        armature, scene = bpy.context.active_object, bpy.context.scene
+        scene.render.fps = 30
+        bpy.context.view_layer.objects.active = armature.children[0]                  # its mesh will do
+        for frame, name in ((1, "Neutral"), (20, "ang"), (60, "Neutral")):
+            scene.frame_set(frame)
+            self.assertEqual(bpy.ops.dirge.key_expression(name=name), {"FINISHED"})
+        self.assertEqual(self.shown(armature, range(1, 80)), {1: "Neutral", 20: "Angry", 60: "Neutral"})
+        # Two blinks: closed 1 frame after they begin, opening at 3 and over at 6; the next 9.5 frames later.
+        self.assertEqual(bpy.ops.dirge.play_expression(name="Blink", frame=30, repeat=2), {"FINISHED"})
+        blinks = {1: "Neutral", 20: "Angry", 30: "Eyes Half Closed", 31: "Eyes Closed", 33: "Eyes Half Closed",
+                  36: "Angry", 40: "Eyes Half Closed", 41: "Eyes Closed", 43: "Eyes Half Closed", 45: "Angry",
+                  60: "Neutral"}
+        self.assertEqual(self.shown(armature, range(1, 80)), blinks)
+        self.assertEqual(bpy.ops.dirge.play_expression(name="eye", frame=30, repeat=2), {"FINISHED"})   # again
+        self.assertEqual(self.shown(armature, range(1, 80)), blinks)
+        self.assertEqual(bpy.ops.dirge.play_expression(name="Blink", frame=57), {"FINISHED"})  # into the next key
+        self.assertEqual(list(self.shown(armature, range(55, 80)).items())[-1], (63, "Neutral"))
+        action = armature.data.animation_data.action
+        self.assertTrue(action.use_fake_user)
+        bpy.ops.dirge.import_animation(names=session.current().clips(session.current().character("n012"))[0].name)
+        self.assertEqual(armature.data.animation_data.action, action)                 # the body has its own
+        scene.frame_set(20)
+        self.assertEqual(bpy.ops.dirge.clear_expression(), {"FINISHED"})
+        self.assertEqual(armature.data[expression.EXPRESSION], expression.NEUTRAL)
+        with self.assertRaises(RuntimeError):
+            bpy.ops.dirge.clear_expression()
+        self.assertEqual(bpy.ops.dirge.clear_expression(everything=True), {"FINISHED"})
+        self.assertEqual(self.shown(armature, (1, 30, 60)), {1: "Automatic"})
+        # Without earlier keys, the face before the blink stays as it was.
+        self.assertEqual(bpy.ops.dirge.play_expression(name="Blink", frame=40), {"FINISHED"})
+        self.assertEqual(self.shown(armature, range(1, 60)), {
+            1: "Automatic", 40: "Eyes Half Closed", 41: "Eyes Closed", 43: "Eyes Half Closed", 46: "Automatic"})
+
+    def test_expression_of_two_eyes(self):
+        """The eyes of Cid are apart in the texture, so the game has one animation for each."""
+        catalog = session.current()
+        anims = {a.name: a for a in tad.load(catalog.model(catalog.character("n003")))}
+        bpy.ops.dirge.import_character(key="n003")
+        atlas = next(i for i in bpy.data.images if "dirge_atlas_frames" in i)
+        got = np.empty(4 * atlas.size[0] * atlas.size[1], np.float32)
         atlas.pixels.foreach_get(got)
-        np.testing.assert_allclose(got.reshape(height, -1, 4)[:, :width], plain.rgba_float(), atol=1 / 255)
+        tiles = np.split(got.reshape(atlas.size[1], -1, 4)[::-1], atlas["dirge_atlas_frames"], axis=1)
+        numbers = {label: number for _name, label, _d, number in expression.choices(bpy.context.active_object)}
+        for label in ("Eyes Closed", "Look Right", "Frown"):
+            for eye in (anims["@_eye"], anims["@_eye2"]):
+                at = np.s_[eye.dy:eye.dy + eye.height, eye.dx:eye.dx + eye.width]
+                self.assertGreater(np.abs(tiles[numbers[label] - 1][at] - tiles[0][at]).max(), 0.02, label)
+
+    def test_no_expressions(self):
+        for options in ({"key": "p000", "tex_anims": False}, {"key": "w003"}):
+            bpy.ops.dirge.import_character(**options)
+            self.assertNotIn(expression.EXPRESSION, bpy.context.active_object.data)
+            self.assertFalse(bpy.ops.dirge.key_expression.poll())
 
     def test_cloth_sides(self):
         """The two sides of a coat may not lie in the same place, or they would mix on screen."""

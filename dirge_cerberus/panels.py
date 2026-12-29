@@ -3,6 +3,8 @@
 import bpy
 
 from . import session
+from .build import expression
+from .operators import expressive
 
 
 class DIRGE_UL_characters(bpy.types.UIList):
@@ -150,6 +152,39 @@ class DIRGE_PT_clips(_Child, bpy.types.Panel):
         operator.bake_cloth = state.bake_cloth
 
 
+class DIRGE_PT_expressions(_Panel, bpy.types.Panel):
+    """For the active model, whether or not a disc is open"""
+    bl_label = "Expressions"
+    bl_parent_id = "DIRGE_PT_main"
+
+    @classmethod
+    def poll(cls, context):
+        return expressive(context) is not None
+
+    def draw(self, context):
+        layout, state = self.layout, context.window_manager.dirge
+        data = expressive(context).data
+        column = layout.column()
+        column.use_property_split = True                   # with the diamond that keys the property
+        column.prop(data, expression.PATH, text="Expression")
+
+        grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        for name, label, _description, number in expression.choices(expressive(context)):
+            operator = grid.operator("dirge.key_expression", text=label, depress=data[expression.EXPRESSION] == number)
+            operator.name, operator.insert = name, state.expression_keys
+        layout.prop(state, "expression_keys")
+
+        animations = expression.runs(expressive(context))
+        if animations:
+            layout.label(text="Key a whole animation:")
+            grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+            for run in animations:
+                grid.operator("dirge.play_expression", text=run["label"], icon="PLAY").name = run["name"]
+        row = layout.row(align=True)
+        row.operator("dirge.clear_expression", text="Remove Key", icon="KEY_DEHLT").everything = False
+        row.operator("dirge.clear_expression", text="Remove All", icon="TRASH").everything = True
+
+
 class DIRGE_PT_levels(_Child, bpy.types.Panel):
     bl_label = "Levels"
     mode = "LEVEL"
@@ -193,7 +228,8 @@ class DIRGE_PT_levels(_Child, bpy.types.Panel):
 
 
 _classes = (DIRGE_UL_characters, DIRGE_UL_clips, DIRGE_UL_zones,
-            DIRGE_PT_main, DIRGE_PT_models, DIRGE_PT_clips, DIRGE_PT_model_options, DIRGE_PT_levels)
+            DIRGE_PT_main, DIRGE_PT_expressions, DIRGE_PT_models, DIRGE_PT_clips, DIRGE_PT_model_options,
+            DIRGE_PT_levels)
 
 
 def register():

@@ -30,7 +30,7 @@ def atlas_image(frames, source, name):
     """Pack a list of uint8 RGBA arrays ``[H, W, 4]`` side-by-side into one packed image."""
     import numpy as np
     for im in bpy.data.images:
-        if im.get(SOURCE) == source:
+        if im.get(SOURCE) == source and im.get("dirge_atlas_frames") == len(frames):
             return im
     h, w = frames[0].shape[:2]
     strip = np.concatenate(frames, axis=1)
@@ -122,7 +122,8 @@ def build(name, texture, blend="OPAQUE", shading="LIT", second=None, reflection=
     alpha_scale: multiply texture alpha (e.g. 255/128 for raw PS2 additive alpha > 0x80).
     alpha_ref: GS alpha-test reference in [0, 2], recorded as custom property metadata.
     flipbook: optional ``(atlas_image, tile_count)`` for ``texanm.tad`` UV frame switching. The
-    "TadFrame" value picks the tile; it starts at 0, the untouched picture."""
+    "Expression" value picks a tile, counted from 1; while it is 0, the "TadFrame" value does,
+    counted from 0. Both start at 0, the untouched picture."""
     material = bpy.data.materials.new(name)
     if material.node_tree is None:
         material.use_nodes = True
@@ -142,14 +143,21 @@ def build(name, texture, blend="OPAQUE", shading="LIT", second=None, reflection=
         coordinates = t.add("ShaderNodeUVMap", -1560, 0, uv_map="UVMap")
         sep = t.add("ShaderNodeSeparateXYZ", -1380, 0)
         t.link(coordinates.outputs[0], sep.inputs[0])
-        # Wrap U into [0, 1] and select tile k = TadFrame in horizontal strip of frame_count tiles
+        # Wrap U into [0, 1] and select a tile in a horizontal strip of frame_count tiles
         wrap_u = t.add("ShaderNodeMath", -1220, 80, operation="WRAP")
         wrap_u.inputs[1].default_value = 0.0
         wrap_u.inputs[2].default_value = 1.0
         t.link(sep.outputs["X"], wrap_u.inputs[0])
-        frame_val = t.add("ShaderNodeValue", -1380, 200, name="TadFrame", label="TadFrame")
-        frame_val.outputs[0].default_value = 0.0
-        tile_u = t.math("ADD", wrap_u.outputs[0], frame_val.outputs[0], -1080, 120)
+        frame_val = t.add("ShaderNodeValue", -1720, 200, name="TadFrame", label="TadFrame")
+        chosen = t.add("ShaderNodeValue", -1720, 340, name="Expression", label="Expression")
+        frame_val.outputs[0].default_value = chosen.outputs[0].default_value = 0.0
+        pick = t.add("ShaderNodeMix", -1380, 260, data_type="FLOAT", clamp_factor=True)
+        sockets = {s.identifier: s for s in pick.inputs}
+        t.link(chosen.outputs[0], sockets["Factor_Float"])
+        t.link(frame_val.outputs[0], sockets["A_Float"])
+        t.link(t.math("SUBTRACT", chosen.outputs[0], 1.0, -1550, 340), sockets["B_Float"])
+        tile = next(s for s in pick.outputs if s.identifier == "Result_Float")
+        tile_u = t.math("ADD", wrap_u.outputs[0], tile, -1080, 120)
         scaled_u = t.math("MULTIPLY", tile_u, 1.0 / max(1, frame_count), -980, 120)
         comb = t.add("ShaderNodeCombineXYZ", -900, 40)
         t.link(scaled_u, comb.inputs["X"])
