@@ -179,6 +179,27 @@ class TestCloth(unittest.TestCase):
         self.assertAlmostEqual(groups[0].rest[0], 2.5, places=6)
 
 
+    def test_clip_offsets(self):
+        """Every group moves, at 60 Hz, and the offsets are undone by the turn of the bone."""
+        def group(vertex):
+            none = np.zeros(0, int)
+            return smd.ClothGroup(0.2, 0.1, 0.1, np.array([vertex]), np.array([False]),
+                                  none, none, none.astype(bool), none.astype(bool), none.astype(float))
+        part = types.SimpleNamespace(
+            positions=np.array([[1.0, 0, 0], [9.0, 9, 9], [2.0, 0, 0]]), cloth_vertex_map={0: 0, 2: 1},
+            influences=(np.arange(3), np.zeros(3, int), np.ones(3)), cloth_groups=[group(0), group(1)])
+        turned = np.array([[0.0, -1, 0, 5], [1, 0, 0, 6], [0, 0, 1, 7], [0, 0, 0, 1]])
+        bones = types.SimpleNamespace(world=np.eye(4)[None], compose=lambda matrix: matrix[None])
+        clip = types.SimpleNamespace(cloth_flag=2, cloth_window=4, frames=10, pose=lambda _frame, _bones: (turned,))
+        # Ticks 0 to 3 are inside the window: frames 0 and 1. By hand: 0.18, 0.36, then
+        # (0.36 + 0.222) * (1 - 0.25). Game space +Y is the rest pose's +X here.
+        expected = np.zeros((2, 2, 3))
+        expected[0, :, 0], expected[1, :, 0] = 0.18, 0.4365
+        np.testing.assert_allclose(cloth.clip_offsets(part, bones, clip), expected, atol=1e-12)
+        clip.cloth_flag = 0
+        self.assertIsNone(cloth.clip_offsets(part, bones, clip))
+
+
 class TestMotionClothHeader(unittest.TestCase):
     def test_cloth_window_fields(self):
         # Minimal MOD v0x10 with 1 bone, 2 frames, 1 segment (empty tracks)

@@ -17,7 +17,7 @@ ISO = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else os.environ.get
 import dirge_cerberus                                      # noqa: E402
 from dirge_cerberus import session                         # noqa: E402
 from dirge_cerberus.build import character, common         # noqa: E402
-from dirge_cerberus.core import skeleton, smd              # noqa: E402
+from dirge_cerberus.core import cloth, skeleton, smd, tad, texture     # noqa: E402
 
 
 def setUpModule():
@@ -60,8 +60,12 @@ class Characters(Case):
         mesh = armature.children[0]
         self.assertFalse(mesh.data.validate())
         self.assertTrue(mesh.data.has_custom_normals)
+        # The pin mask for Blender's own cloth is a group too, but no bone: it moves nothing.
+        pins = mesh.vertex_groups["dirge_cloth_pin"].index
+        self.assertNotIn("dirge_cloth_pin", armature.data.bones)
+        self.assertTrue(any(g.group == pins for v in mesh.data.vertices for g in v.groups))
         for v in mesh.data.vertices:
-            self.assertAlmostEqual(sum(g.weight for g in v.groups), 1.0, delta=0.02)
+            self.assertAlmostEqual(sum(g.weight for g in v.groups if g.group != pins), 1.0, delta=0.02)
         images = [n.image for m in mesh.data.materials for n in m.node_tree.nodes if n.type == "TEX_IMAGE"]
         self.assertTrue(images and all(i is not None and i.packed_file for i in images))
         height = max(v.co.z for v in mesh.data.vertices) - min(v.co.z for v in mesh.data.vertices)
@@ -110,6 +114,107 @@ class Characters(Case):
         mesh.vertices.foreach_get("co", got)
         self.assertLess(np.abs(got.reshape(-1, 3)[:len(expected)] - expected).max(), 5e-3)
 
+    def cloth_error(self, armature, key, clip, frames, merged=True):
+        """(largest distance between the cloth in Blender and the game's solver, largest distance
+        of the solver from the skinned pose), in metres."""
+        catalog = session.current()
+        buf = catalog.model(catalog.character(key))
+        bones, worst, size = skeleton.load(buf), 0.0, 0.0
+        expected, places = {}, {}
+        for number, part in enumerate(smd.load(buf, bones, 0)):
+            if not part.cloth_groups:
+                continue
+            v, b, w = part.influences
+            rest = np.c_[part.positions, np.ones(len(part.positions))]
+            targets = np.zeros((2 * clip.frames - 1, 256, 3))
+            for tick in range(len(targets)):               # the solver runs at 60 Hz
+                world = bones.compose(*clip.pose(tick / 2, bones)) @ np.linalg.inv(bones.world)
+                skinned = np.zeros((len(rest), 3))
+                np.add.at(skinned, v, np.einsum("nij,nj->ni", world[b], rest[v])[:, :3] * w[:, None])
+                for point, i in part.cloth_vertex_map.items():
+                    targets[tick, i] = skinned[point]
+                    places[number, i] = tuple(np.round(part.positions[point], 3))
+            for group in part.cloth_groups:
+                moved, _k = cloth.simulate_sequence(group, targets, clip.cloth_flag, clip.cloth_window)
+                for i in group.verts:
+                    expected[number, int(i)] = moved[::2, i], targets[::2, i]
+        checked = set()
+        for frame in frames:
+            bpy.context.scene.frame_set(1 + frame)
+            graph = bpy.context.evaluated_depsgraph_get()
+            for ob in (o for o in armature.children if o.type == "MESH"):
+                if character.CLOTH_VERTEX not in ob.data.attributes:
+                    continue
+                ids = [a.value for a in ob.data.attributes[character.CLOTH_VERTEX].data]
+                owners = [a.value for a in ob.data.attributes[character.CLOTH_PART].data]
+                points = ob.evaluated_get(graph).data.vertices
+                for point, owner, i in zip(points, owners, ids):
+                    if i >= 0:
+                        moved, target = (common.points(x[frame], armature[character.SCALE]) for x in expected[owner, i])
+                        worst = max(worst, np.linalg.norm(np.array(point.co) - moved))
+                        size = max(size, np.linalg.norm(moved - target))
+                        checked.add((owner, i))
+        # Merging the seams joins the two sides of the cloth, which then move as one.
+        self.assertEqual({places[c] for c in checked}, set(places.values()))
+        if not merged:
+            self.assertEqual(checked, set(expected))
+        return worst, size
+
+    def play(self, armature, key, name):
+        catalog = session.current()
+        action = bpy.data.actions["%s_%s" % (key, name)]
+        common.assign_action(armature, action, action.slots[0])
+        return catalog.load_clip(next(c for c in catalog.clips(catalog.character(key)) if c.name == name))
+
+    def test_cloth_bake(self):
+        """p001 has six groups of cloth in three parts."""
+        for key, names, options in (("p000", ("h_rn", "h_wk"), {}), ("p001", ("rn",), {}),
+                                    ("p001", ("rn",), {"join_parts": False, "merge_seams": False})):
+            with self.subTest(key=key, **options):
+                self.setUp()
+                bpy.ops.dirge.import_character(key=key, names=",".join(names), bake_cloth=True, **options)
+                armature = bpy.context.active_object
+                for name in names:                         # the cloth follows the action
+                    clip = self.play(armature, key, name)
+                    error, size = self.cloth_error(armature, key, clip, (0, 1, 3, 8, clip.frames - 1),
+                                                   options.get("merge_seams", True))
+                    self.assertLess(error, 5e-3, name)
+                    self.assertGreater(size, 0.05, name)
+
+    def test_cloth_bake_later(self):
+        catalog = session.current()
+        still = next(c.name for c in catalog.clips(catalog.character("p000")) if not catalog.load_clip(c).cloth_window)
+        bpy.ops.dirge.import_character(key="p000", names=still)
+        armature = bpy.context.active_object
+        self.assertEqual(bpy.ops.dirge.import_animation(names="h_rn", bake_cloth=True), {"FINISHED"})
+        self.assertLess(self.cloth_error(armature, "p000", self.play(armature, "p000", "h_rn"), (3, 10))[0], 5e-3)
+        self.play(armature, "p000", still)                 # a clip without cloth movement hides all shapes
+        bpy.context.scene.frame_set(4)
+        mesh = next(o for o in armature.children if o.type == "MESH").evaluated_get(
+            bpy.context.evaluated_depsgraph_get()).data
+        self.assertFalse(any(k.value for k in mesh.shape_keys.key_blocks[1:]) if mesh.shape_keys else False)
+        self.assertEqual(armature.evaluated_get(bpy.context.evaluated_depsgraph_get())[character.CLOTH], 0)
+
+    def test_blink(self):
+        """Every picture of a blink shows, at 60 Hz, and then the untouched face until the next."""
+        catalog = session.current()
+        owner = catalog.character("p000")
+        blink = next(a for a in tad.load(catalog.model(owner)) if a.autoplay)
+        bpy.ops.dirge.import_character(key="p000")
+        material = next(m for m in bpy.data.materials if m.get("dirge_tad_name") == blink.name)
+        curve = material.node_tree.animation_data.action.layers[0].strips[0].channelbags[0].fcurves[0]
+        period = blink.frames + (blink.wait_min + blink.wait_max) // 2
+        for tick in range(2 * period + 5):
+            at = tick % period
+            self.assertEqual(curve.evaluate(1.1 + tick / 2), blink.key_at(at) + 1 if at < blink.frames else 0, tick)
+        atlas = next(n.image for n in material.node_tree.nodes if n.type == "TEX_IMAGE" and "dirge_atlas_frames" in n.image)
+        plain = texture.MaterialTable(catalog.textures(owner), 0).image(int(atlas["dirge_source"].split("/")[-2]))
+        width, height = plain.size
+        self.assertEqual(tuple(atlas.size), (width * (len(blink.keys) + 1), height))
+        got = np.empty(4 * atlas.size[0] * height, np.float32)
+        atlas.pixels.foreach_get(got)
+        np.testing.assert_allclose(got.reshape(height, -1, 4)[:, :width], plain.rgba_float(), atol=1 / 255)
+
     def test_cloth_sides(self):
         """The two sides of a coat may not lie in the same place, or they would mix on screen."""
         for merge in (True, False):
@@ -154,6 +259,27 @@ class Levels(Case):
                 if n.type == "TEX_IMAGE":
                     self.assertIsNotNone(n.image)
 
+    def test_collision(self):
+        for zone in (128, 146):                                # the second repeats a face
+            with self.subTest(zone=zone):
+                self.setUp()
+                self.assertEqual(bpy.ops.dirge.import_collision(zone=zone), {"FINISHED"})
+                boxes = 0
+                for o in (o for o in bpy.data.objects if o.type == "MESH"):
+                    if "dirge_eib_index" not in o:
+                        self.assertFalse(o.data.validate(), o.name)
+                        used = np.empty(len(o.data.loops), np.int32)
+                        o.data.loops.foreach_get("vertex_index", used)
+                        self.assertEqual(len(np.unique(used)), len(o.data.vertices), o.name)
+                        continue
+                    boxes += 1                             # the game tests for a unit cube
+                    box = session.current().collision(zone, int(o.name.split("_")[1][1:], 16))[1][o["dirge_eib_index"]]
+                    corners = np.array([o.matrix_world @ v.co for v in o.data.vertices]) / 0.1 @ common.AXES
+                    unit = np.c_[corners, np.ones(8)] @ box.matrix.T
+                    np.testing.assert_allclose(np.abs(unit[:, :3]), 0.5, atol=1e-3)
+                if zone == 128:
+                    self.assertGreater(boxes, 20)
+
     def test_bad_requests(self):
         for call in (lambda: bpy.ops.dirge.import_level(zone=5), lambda: bpy.ops.dirge.import_character(key="p999"),
                      lambda: bpy.ops.dirge.import_level(zone=128, parts="99"),
@@ -175,7 +301,7 @@ class Sidebar(Case):
             self.assertGreater(len(state.clips), 0, source)
         state.clips[0].use = state.clips[3].use = True
         self.assertEqual(bpy.ops.dirge.import_character(key="p000", clips="SELECTED"), {"FINISHED"})
-        self.assertEqual(len(bpy.data.actions), 2)
+        self.assertEqual(sum("dirge_source" in a for a in bpy.data.actions), 2)    # there is a blink too
         state.zone = 5
         self.assertGreater(len(state.parts), 0)
         bpy.ops.dirge.tick(target="parts", value=False)

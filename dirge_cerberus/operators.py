@@ -20,6 +20,7 @@ from .build import common
 from .build import level as build_level
 from .build import stage as build_stage
 from .catalog import rig
+from .core import smd
 from .core.archive import ArchiveError
 from .core.collision import CollisionError
 from .core.level import LevelError
@@ -168,14 +169,18 @@ CLIPS = [("NONE", "None", "Only the model"), ("SELECTED", "Selected", "The anima
          ("ALL", "All", "Every animation of the list")]
 
 
-def _import_clips(context, catalog, armature, character, refs, root_motion, set_fps,
-                  bake_cloth=False, meshes=()):
+def _import_clips(operator, context, catalog, armature, character, refs):
+    """Make actions of clips, with the settings of an operator that has the _Clips options."""
     model_buf = catalog.model(character)
     skeleton = rig(model_buf)[0]
-    parts = None
-    if bake_cloth and meshes:
-        from .core import smd as core_smd
-        parts = core_smd.load(model_buf, skeleton, 0)
+    parts, meshes = [], [o for o in armature.children if o.type == "MESH"]
+    if operator.bake_cloth and refs:
+        parts = smd.load(model_buf, skeleton, armature.get(build_character.DETAIL, 0))
+        if not any(p.cloth_groups for p in parts):
+            parts = []
+        elif build_character.CLOTH not in armature:
+            operator.report({"WARNING"}, "%s was imported without cloth data, so its cloth is not baked" % armature.name)
+            parts = []
     refs = [r for r in refs if r.bones == skeleton.count]
     first = None
     window = context.window_manager
@@ -185,10 +190,10 @@ def _import_clips(context, catalog, armature, character, refs, root_motion, set_
             clip = catalog.load_clip(ref)
             made = build_character.build_action(
                 armature, skeleton, clip, "%s_%s" % (armature.get(build_character.CHARACTER, character.key), ref.name),
-                root_motion=root_motion)
+                root_motion=operator.root_motion)
             made[0]["dirge_source"] = "%08x/%d %s" % (ref.code, ref.index, ref.source)
-            if parts and clip.cloth_flag == 2:
-                build_character.bake_cloth_action(armature, meshes, parts, skeleton, clip)
+            if parts:
+                build_character.bake_cloth_action(armature, meshes, parts, skeleton, clip, *made)
             first = first or (made, clip)
             window.progress_update(i)
     finally:
@@ -196,7 +201,7 @@ def _import_clips(context, catalog, armature, character, refs, root_motion, set_
     if first:
         (action, slot), clip = first
         common.assign_action(armature, action, slot)
-        if set_fps:
+        if operator.set_fps:
             scene = context.scene
             scene.render.fps, scene.render.fps_base = common.FRAME_RATE, 1.0
             scene.frame_start, scene.frame_end = 1, max(clip.frames, 2)
@@ -232,6 +237,8 @@ class _Clips:
                               description="Keep the movement over the ground")
     set_fps: BoolProperty(name="Scene to 30 fps", default=True,
                           description="Match the frame rate and range of the scene to the animation")
+    bake_cloth: BoolProperty(name="Bake Cloth Simulation", default=False,
+                             description="Add the game's cloth movement at the start of the animations as shape keys")
 
 
 class DIRGE_OT_import_character(_Import, _Clips, bpy.types.Operator):
@@ -249,7 +256,6 @@ class DIRGE_OT_import_character(_Import, _Clips, bpy.types.Operator):
     markers: BoolProperty(name="Attachment Points", default=False)
     tex_anims: BoolProperty(name="Texture Animations", default=True)
     cloth_data: BoolProperty(name="Cloth Data", default=True)
-    bake_cloth: BoolProperty(name="Bake Cloth Simulation", default=False)
 
     def run(self, context, catalog):
         character = catalog.character(self.key)
@@ -258,9 +264,8 @@ class DIRGE_OT_import_character(_Import, _Clips, bpy.types.Operator):
             "scale": self.scale, "variant": self.detail, "shading": self.shading,
             "join_parts": self.join_parts, "merge_seams": self.merge_seams,
             "reflections": self.reflections, "markers": self.markers,
-            "tex_anims": self.tex_anims, "cloth_data": self.cloth_data})
-        count = _import_clips(context, catalog, armature, character, refs, self.root_motion, self.set_fps,
-                              bake_cloth=self.bake_cloth, meshes=meshes)
+            "tex_anims": self.tex_anims, "cloth_data": self.cloth_data or self.bake_cloth})
+        count = _import_clips(self, context, catalog, armature, character, refs)
         if not meshes:
             self.report({"WARNING"}, "%s has bones but no geometry" % character.key)
         return "Imported %s%s" % (character.title, " with %d animations" % count if count else "")
@@ -295,7 +300,7 @@ class DIRGE_OT_import_animation(_Import, _Clips, bpy.types.Operator):
         if not refs:
             raise ValueError("No animation is ticked in the list")
         # Keys are stored relative to the rest pose, so it must be that of the armature itself.
-        count = _import_clips(context, catalog, armature, own, refs, self.root_motion, self.set_fps)
+        count = _import_clips(self, context, catalog, armature, own, refs)
         return "Imported %d animations for %s" % (count, armature.name)
 
 

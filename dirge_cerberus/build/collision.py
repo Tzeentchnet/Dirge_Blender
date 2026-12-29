@@ -38,7 +38,8 @@ def _wire_box(collection, name, mat_world, bmin, bmax, props=None):
 def _tri_mesh(collection, name, verts, tris, scale, attrs=None):
     if not len(tris):
         return None
-    mesh = common.new_mesh(name, common.points(verts, scale), [tris[:, [0, 2, 1]]])
+    used, tris = np.unique(tris, return_inverse=True)      # the points of other objects stay out
+    mesh = common.new_mesh(name, common.points(verts[used], scale), [tris.reshape(-1, 3)[:, [0, 2, 1]]])
     if attrs:
         for attr_name, values in attrs.items():
             layer = mesh.attributes.new(attr_name, "INT", "FACE")
@@ -62,10 +63,16 @@ def build_chunk(parent_collection, label, cid, eib, scale=0.1, import_cid=True, 
 
         # Sub-tree-0 tag-0 walk mesh (preserving polygon flags and footstep material words)
         if cid.walk_polys:
-            wverts = common.points(cid.walk_verts, scale)
-            polys = [list(p.verts)[::-1] for p in cid.walk_polys]
+            wverts, polys, seen = common.points(cid.walk_verts, scale).tolist(), [], set()
+            for p in cid.walk_polys:
+                corners = list(p.verts)[::-1]
+                if frozenset(corners) in seen:             # a repeated face needs its own points
+                    wverts += [wverts[v] for v in corners]
+                    corners = list(range(len(wverts) - len(corners), len(wverts)))
+                seen.add(frozenset(p.verts))
+                polys.append(corners)
             mesh = bpy.data.meshes.new(label + "_walk")
-            mesh.from_pydata(wverts.tolist(), [], polys)
+            mesh.from_pydata(wverts, [], polys)
             flags_attr = mesh.attributes.new("dirge_walk_flags", "INT", "FACE")
             flags_attr.data.foreach_set("value", np.array([p.flags for p in cid.walk_polys], np.int32))
             mat_attr = mesh.attributes.new("dirge_walk_material", "INT", "FACE")
@@ -107,6 +114,7 @@ def build_chunk(parent_collection, label, cid, eib, scale=0.1, import_cid=True, 
 
     if import_eib and eib:
         eib_col = common.collection(label + "_eib", col)
+        half = 0.5 * scale                                 # the transform scales positions only
         for box in eib:
             try:
                 inv = np.linalg.inv(box.matrix)
@@ -120,7 +128,7 @@ def build_chunk(parent_collection, label, cid, eib, scale=0.1, import_cid=True, 
                 "dirge_eib_chunks": "%02x,%02x" % box.chunks,
             }
             out.append(_wire_box(eib_col, "%s_eib_%02d_%02x_%02x" % (label, box.index, box.chunks[0], box.chunks[1]),
-                                 mat_b, (-0.5, -0.5, -0.5), (0.5, 0.5, 0.5), props))
+                                 mat_b, (-half,) * 3, (half,) * 3, props))
     return out
 
 

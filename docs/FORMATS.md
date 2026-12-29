@@ -293,7 +293,9 @@ blend (`+0x04`, `0.1`), damping (`+0x08`, `0.1`), `s16` constraint count (`+0x12
 `FUN_005b0d30` runs 4 stretch-only Gauss-Seidel passes (gain `0.8`), then pulls vertices toward the skinned pose by
 `max(k, blend)` where `k = (1 - remaining / total)^2`. The settle window is armed when `mod` header byte `+0x19 == 2`
 (`total = 2 * u16(+0x1a)` ticks) or on turns past ~7°. The importer creates a `dirge_cloth_pin` vertex group, stores
-cloth parameters, and offers an optional **Bake Cloth Simulation** shape-key baker (`core/cloth.py`).
+cloth parameters, and offers an optional **Bake Cloth Simulation** shape-key baker (`core/cloth.py`). The solver runs once per
+60 Hz tick, twice per clip frame, in world space; the importer turns the offsets back into the rest pose, because Blender applies shape
+keys before the bones.
 
 Draw order (`FUN_005b2ef8` / `FUN_005b2550`): parts draw last-to-first; deferred groups (`group_flags & 1`) go into
 32 LIFO buckets `(group_flags & 0x3e) >> 1` drawn after all opaque groups. Descriptor flag `0x02` uses
@@ -484,7 +486,8 @@ Implemented in `dirge_cerberus/core/`:
 - **Character texture animations (`texanm.tad`, `core/tad.py`)**: payload `+8` count, `+0xc` offset table; per entry:
   `+0` src/`+1` dst texture entry index, `+4` dst `(x, y)`, `+8` `(w, h)`, `+0xc` frames, `+0xe` key count, `+0x10` name
   (`@` prefix = autoplay), `+0x18/+0x1a` random wait range, `+0x20` keys `{s16 sx, sy, end_frame, pad}`. GS local→local
-  index copy uses the target entry's CLUT. Imported as packed horizontal flipbook atlases with stepped `CONSTANT` actions.
+  index copy uses the target entry's CLUT. Frames and waits count 60 Hz ticks. The texture is uploaded afresh for every draw and nothing
+  is copied during a wait, so the untouched picture shows then (`FUN_005aa9e8`, `FUN_005aa838`). Imported as packed horizontal flipbook atlases with stepped `CONSTANT` actions.
 - **Collision (`cid`) and streaming boxes (`eib`) (`06ZZCC11`, `core/collision.py`)**: CID v2 inline quad-soup and v9–v19
   four sub-trees (`+0x38` walk mesh + primitives, `+0x58` raycast/vis, `+0x78` prop primitives, `+0x98` nearest/light-2).
   Tag-0 faces carry walk-mesh flags (`+0x04`), footstep material (`+0x06`), and 4 edge neighbour pointers (`+0x10`).

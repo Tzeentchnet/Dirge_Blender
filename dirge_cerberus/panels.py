@@ -147,6 +147,7 @@ class DIRGE_PT_clips(_Child, bpy.types.Panel):
         operator = column.operator("dirge.import_animation", text="Add %d to the Active Model" % ticked, icon="ACTION")
         operator.key, operator.clips = chosen.key, "SELECTED"
         operator.root_motion, operator.set_fps = state.root_motion, state.set_fps
+        operator.bake_cloth = state.bake_cloth
 
 
 class DIRGE_PT_levels(_Child, bpy.types.Panel):

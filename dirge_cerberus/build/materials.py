@@ -121,7 +121,8 @@ def build(name, texture, blend="OPAQUE", shading="LIT", second=None, reflection=
     second: picture to fade to with the "Crossfade" value. scroll: add a "Scroll" mapping.
     alpha_scale: multiply texture alpha (e.g. 255/128 for raw PS2 additive alpha > 0x80).
     alpha_ref: GS alpha-test reference in [0, 2], recorded as custom property metadata.
-    flipbook: optional ``(atlas_image, frame_count)`` for ``texanm.tad`` UV frame switching."""
+    flipbook: optional ``(atlas_image, tile_count)`` for ``texanm.tad`` UV frame switching. The
+    "TadFrame" value picks the tile; it starts at 0, the untouched picture."""
     material = bpy.data.materials.new(name)
     if material.node_tree is None:
         material.use_nodes = True

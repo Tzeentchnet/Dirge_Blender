@@ -7,6 +7,7 @@ import numpy as np
 from . import container
 
 VERSIONS = (0x10, 0x11, 0x12, 0x13)
+TICKS_PER_FRAME = 2                    # the game runs at 60 Hz and clips at 30 frames per second
 SEGMENT = 255                      # frames per segment
 FRAME_RATE = 30.0                  # clips advance half a frame per 60 Hz tick
 

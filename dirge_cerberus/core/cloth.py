@@ -7,6 +7,8 @@ the character's facing turns past ~7 degrees (``dot < 0.992``).
 """
 import numpy as np
 
+from .motion import TICKS_PER_FRAME
+
 CONSTRAINT_ITERS = 4          # FUN_005b0d30: 4 sequential passes
 CONSTRAINT_GAIN = 0.8         # FUN_005b09f8: 0x3f4ccccd
 
@@ -107,3 +109,42 @@ def simulate_sequence(group, targets_seq, cloth_flag=0, cloth_window=0,
         if remaining > 0:
             remaining -= 1
     return out, ks
+
+
+def clip_offsets(part, skeleton, clip):
+    """How far the cloth of a ``smd`` part hangs off its skinned pose while ``clip`` plays.
+
+    Returns [frame, cloth vertex, xyz] up to the end of the settle window, or None when the
+    part has no cloth or the clip opens no window. The offsets are in rest space: added to the
+    rest positions, they are turned by the bones like the points themselves."""
+    if clip.cloth_flag != 2 or clip.cloth_window <= 0 or not part.cloth_groups or not part.cloth_vertex_map:
+        return None
+    points = np.array(list(part.cloth_vertex_map.keys()), int)
+    ids = np.array(list(part.cloth_vertex_map.values()), int)
+    count = 1 + max(int(ids.max()), max(int(g.verts.max()) for g in part.cloth_groups))
+    # When the window has run out, the pull is 1 and the cloth sits on its target.
+    ticks = min(TICKS_PER_FRAME * (max(clip.frames, 1) - 1) + 1, clip.cloth_window)
+    frames = (ticks - 1) // TICKS_PER_FRAME + 1
+
+    row = np.full(len(part.positions), -1)
+    row[points] = np.arange(len(points))
+    v, b, w = part.influences
+    mine = row[v] >= 0
+    v, b, w = row[v[mine]], b[mine], w[mine]
+    rest = np.c_[part.positions[points], np.ones(len(points))]
+    bind = np.linalg.inv(skeleton.world)
+    targets, back = np.zeros((ticks, count, 3)), np.zeros((frames, count, 3, 3))
+    for tick in range(ticks):
+        world = skeleton.compose(*clip.pose(tick / TICKS_PER_FRAME, skeleton)) @ bind
+        skin = np.zeros((len(points), 4, 4))
+        np.add.at(skin, v, world[b] * w[:, None, None])
+        targets[tick, ids] = np.einsum("nij,nj->ni", skin, rest)[:, :3]
+        if tick % TICKS_PER_FRAME == 0:
+            back[tick // TICKS_PER_FRAME, ids] = np.linalg.pinv(skin[:, :3, :3])
+
+    out = np.zeros((frames, count, 3))
+    for group in part.cloth_groups:
+        moved, _ks = simulate_sequence(group, targets, clip.cloth_flag, clip.cloth_window)
+        hang = (moved - targets)[::TICKS_PER_FRAME, group.verts]
+        out[:, group.verts] = np.einsum("fnij,fnj->fni", back[:, group.verts], hang)
+    return out
