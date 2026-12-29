@@ -80,6 +80,10 @@ def check_level(code):
         st["shared map"] += c.extra_pass == level.SHARED_MAP
         st["own map"] += c.extra_pass == level.OWN_MAP
         st["normals"] += c.normal is not None
+        if c.crossfade:
+            st["fade"] += 1
+            st["fade colours"] += not np.array_equal(c.colour, c.second_colour)
+            st["fade shape"] += not np.array_equal(c.positions, c.second_positions)
         if c.normal is not None:
             st["bad normals"] += bool((np.abs(np.linalg.norm(c.normal, axis=1) - 1) > 0.02).any()) or not c.extra_pass
         st["box fits"] += bool((np.abs(lo - box.min(0)) < 1).all() and (np.abs(hi - box.max(0)) < 1).all())
@@ -154,8 +158,9 @@ class Disc(unittest.TestCase):
         st = over(check_level, [c for c in self.codes if c >> 24 == 6 and c & 0xFF == 0x12 and c >> 8 & 0xFF < 0x80])
         self.assertGreater(st["parts"], 400)
         self.assertEqual((st["shared map"], st["own map"], st["normals"], st["bad normals"]), (7, 25, 32, 0), st)
+        self.assertEqual((st["fade"], st["fade colours"], st["fade shape"]), (1432, 1123, 354), st)
         self.assertEqual((st["problems"], st["no texture file"], st["tracks of no node"]), (0, 0, 0), st)
-        self.assertGreater(st["box fits"] / st["chains"], 0.998)
+        self.assertEqual(st["box fits"], st["chains"])
         print(dict(st))
 
     def test_textures(self):

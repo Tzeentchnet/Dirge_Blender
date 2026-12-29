@@ -16,6 +16,7 @@ FLAG_TWO_SIDED, FLAG_BLENDED, FLAG_CROSSFADE = 0x01, 0x02, 0x100
 SHARED_MAP, OWN_MAP = 1, 2             # ``extra_pass``: reflects the map all models share, or ``second``
 SHINE = 0.5                            # strength of the reflections
 NORMALS = 5                            # where a packet puts its normals; only reflecting objects have any
+SECOND_POSITIONS, SECOND_COLOURS = 6, 7     # and the version that a fading object fades to
 ALWAYS = 0x80                          # visibility groups from here on are never hidden
 ENV_OFF, ENV_STRIDE, ENV_SLOTS = 0x24, 0xC4, 32
 MIN_ENV_VERSION = 4                    # FUN_0026afe8 skips env table for BMD version <= 3
@@ -59,9 +60,12 @@ class Chain:
 
     Faces wind counter-clockwise seen from their visible side (the game itself draws the
     clockwise side). ``quads`` start on the diagonal the game splits them along.
-    ``normal`` is None for objects without a reflection."""
+    ``normal`` is None for objects without a reflection. ``second_positions`` and
+    ``second_colour`` are what an object with ``crossfade`` fades to, None for the others.
+    ``second`` is the slot of the texture that it reflects."""
     __slots__ = ("offset", "slot", "second", "flags", "bucket", "alpha_ref", "extra_pass",
                  "group", "environment", "two_sided", "positions", "uv", "colour", "normal",
+                 "second_positions", "second_colour",
                  "triangles", "quads", "box")
 
     @property
@@ -72,7 +76,7 @@ class Chain:
 
     @property
     def crossfade(self):
-        """True when the chain fades between its two textures (level animation drives it)."""
+        """True when the chain fades to its second positions and colours (level animation drives it)."""
         return bool(self.flags & FLAG_CROSSFADE)
 
     @property
@@ -104,10 +108,11 @@ def _chain(buf, base, offset, problems):
     c.box = np.frombuffer(buf, "<f4", 36, at).reshape(9, 4)[:, :3].astype(float)
 
     positions, uvs, colours, normals, tris, quads = [], [], [], [], [], []
+    second_positions, second_colours = [], []
     used, p = 0, at + 0xB0
     while buf[p:p + 4] == PACKET:
         listed, mode, row, sided = False, 0, np.zeros(4, int), 0
-        pos = uv = col = normal = floats = None
+        pos = uv = col = normal = floats = other_pos = other_col = None
         stop = None
         for cmd, u in vif.walk(buf, p, len(buf), dma_tags=False):
             if cmd == vif.STMOD:
@@ -122,14 +127,20 @@ def _chain(buf, base, offset, problems):
                     sided = u.data[0, 3:4].view("<u4")[0] & 0xFFFF
                     listed = bool(u.data[1, 1:2].view("<u4")[0] & 0x8000)
                 elif u.components == 3:
-                    floats = u.data                      # large pieces use 32-bit integers
-                    pos = (u.data if u.bits == 16 else u.data.view("<i4")).astype(np.int64)
+                    # Large pieces use 32-bit integers.
+                    points = (u.data if u.bits == 16 else u.data.view("<i4")).astype(np.int64)
                     if mode == 2:                        # each value adds to the previous one
-                        pos = np.cumsum(pos, 0) + row[:3]
+                        points = np.cumsum(points, 0) + row[:3]
                     elif mode == 1:
-                        pos = pos + row[:3]
+                        points = points + row[:3]
+                    if u.address == SECOND_POSITIONS:
+                        other_pos = points
+                    else:
+                        floats, pos = u.data, points
                 elif u.components == 4 and u.bits == 8 and u.address == NORMALS:
                     normal = u.data[:, :3]
+                elif u.components == 4 and u.bits == 8 and u.address == SECOND_COLOURS:
+                    other_col = u.data.view(np.uint8)
                 elif u.components == 4 and u.bits == 8:
                     col = u.data.view(np.uint8)
                 elif u.components == 2:
@@ -149,6 +160,12 @@ def _chain(buf, base, offset, problems):
         colours.append(col)
         if normal is not None and len(normal) == n:
             normals.append(normal)
+        if c.crossfade:
+            whole = other_pos is not None and other_col is not None and len(other_pos) == len(other_col) == n
+            if not whole:
+                problems.append("no second version in chain %#x" % offset)
+            second_positions.append(other_pos if whole else pos)
+            second_colours.append(other_col if whole else col)
         c.two_sided |= bool(sided & 0x20)
         if listed:
             tris.append(np.arange(n - n % 3).reshape(-1, 3)[:, ::-1] + used)
@@ -167,6 +184,8 @@ def _chain(buf, base, offset, problems):
     c.uv = np.concatenate(uvs) * UV_SCALE if uvs else np.zeros((0, 2))
     c.colour = np.concatenate(colours) / 128.0 if colours else np.zeros((0, 4))
     c.normal = np.concatenate(normals) / 127.0 if normals and len(normals) == len(positions) else None
+    c.second_positions = np.concatenate(second_positions) * POSITION_SCALE if second_positions else None
+    c.second_colour = np.concatenate(second_colours) / 128.0 if second_colours else None
     c.triangles = np.concatenate(tris) if tris else np.zeros((0, 3), int)
     c.quads = np.concatenate(quads) if quads else np.zeros((0, 4), int)
     return c
@@ -281,7 +300,7 @@ class Track:
 
     ``position`` is in tenths of a unit and ``rotation`` in degrees, both with Y and Z the
     other way round than the geometry; ``u``/``v`` scroll the texture, ``blend`` (percent)
-    fades between two textures."""
+    fades to the second version of a chain."""
     __slots__ = ("node", "position", "rotation", "u", "v", "blend")
 
     @property

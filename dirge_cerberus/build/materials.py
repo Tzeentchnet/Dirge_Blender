@@ -71,6 +71,15 @@ class _Tree:
     def link(self, a, b):
         self.tree.links.new(a, b)
 
+    def gamma(self, colour, value, x, y):
+        node = self.add("ShaderNodeGamma", x, y)
+        node.inputs["Gamma"].default_value = value
+        if hasattr(colour, "is_linked"):
+            self.link(colour, node.inputs["Color"])
+        else:
+            node.inputs["Color"].default_value = colour
+        return node.outputs[0]
+
     def math(self, operation, a, b, x, y, clamp=False):
         node = self.add("ShaderNodeMath", x, y, operation=operation, use_clamp=clamp)
         for socket, value in zip(node.inputs, (a, b)):
@@ -130,13 +139,14 @@ def _matcap_group(attribute=None):
     return group
 
 
-def build(name, texture, blend="OPAQUE", shading="LIT", second=None, reflection=None,
+def build(name, texture, blend="OPAQUE", shading="LIT", second_colour=None, reflection=None,
           two_sided=True, vertex_colour=True, scroll=False, alpha_scale=1.0, alpha_ref=None,
           flipbook=None):
     """Material that multiplies the texture with the vertex colours like the console did.
 
     blend: OPAQUE, ALPHA, ADD or SUBTRACT. shading: LIT (Principled) or UNLIT (emission).
-    second: picture to fade to with the "Crossfade" value. scroll: add a "Scroll" mapping.
+    second_colour: colour attribute that the vertex colours fade to with the "Crossfade" value.
+    scroll: add a "Scroll" mapping.
     reflection: a ``Reflection``. The texture's alpha masks it.
     alpha_scale: multiply texture alpha (e.g. 255/128 for raw PS2 additive alpha > 0x80).
     alpha_ref: GS alpha-test reference in [0, 2], recorded as custom property metadata.
@@ -205,43 +215,40 @@ def build(name, texture, blend="OPAQUE", shading="LIT", second=None, reflection=
         node = sample(texture, -900, 0, vector)
         colour, alpha = node.outputs["Color"], node.outputs["Alpha"]
         t.tree.nodes.active = node
-        if second is not None:
-            other = sample(second, -900, -300, vector)
-            fade = t.add("ShaderNodeValue", -900, 160, name="Crossfade", label="Crossfade")
-            fade.outputs[0].default_value = 0.0
-            colour, _n = t.mix("MIX", fade.outputs[0], colour, other.outputs["Color"], -620, 100)
-            keep = t.math("SUBTRACT", 1.0, fade.outputs[0], -620, -140)
-            alpha = t.math("ADD", t.math("MULTIPLY", alpha, keep, -460, -140),
-                           t.math("MULTIPLY", other.outputs["Alpha"], fade.outputs[0], -460, -320), -300, -200)
         if alpha_scale != 1.0:
             alpha = t.math("MULTIPLY", alpha, float(alpha_scale), -380, -200, clamp=(blend != "ADD"))
     if vertex_colour:
         attribute = t.add("ShaderNodeVertexColor", -620, -480, layer_name="Color")
-        colour, _n = t.mix("MULTIPLY", 1.0, colour, attribute.outputs["Color"], -300, 60)
-        alpha = t.math("MULTIPLY", alpha, attribute.outputs["Alpha"], -120, -200, clamp=(blend != "ADD"))
+        tint, tint_alpha = attribute.outputs["Color"], attribute.outputs["Alpha"]
+        if second_colour is not None:
+            attribute.location.x = -1500
+            other = t.add("ShaderNodeVertexColor", -1500, -640, layer_name=second_colour)
+            fade = t.add("ShaderNodeValue", -1500, -340, name="Crossfade", label="Crossfade").outputs[0]
+            fade.default_value = 0.0
+            # The console mixes what the screen shows, not light.
+            tint, _n = t.mix("MIX", fade, t.gamma(tint, 1 / 2.2, -1300, -480),
+                             t.gamma(other.outputs["Color"], 1 / 2.2, -1300, -640), -1120, -480)
+            tint = t.gamma(tint, 2.2, -940, -480)
+            change = t.math("SUBTRACT", other.outputs["Alpha"], tint_alpha, -1300, -800)
+            tint_alpha = t.math("ADD", tint_alpha, t.math("MULTIPLY", change, fade, -1120, -800), -940, -800)
+        colour, _n = t.mix("MULTIPLY", 1.0, colour, tint, -300, 60)
+        alpha = t.math("MULTIPLY", alpha, tint_alpha, -120, -200, clamp=(blend != "ADD"))
     if reflection is not None:
         strength = float(reflection.strength)
         material["dirge_reflection"] = strength
         group = t.add("ShaderNodeGroup", -1120, 420, node_tree=_matcap_group(reflection.normal))
         shine = sample(reflection.picture, -900, 480, group.outputs[0]).outputs["Color"]
         if vertex_colour and reflection.coloured:
-            shine, _n = t.mix("MULTIPLY", 1.0, shine, attribute.outputs["Color"], -600, 420)
+            shine, _n = t.mix("MULTIPLY", 1.0, shine, tint, -600, 420)
         # Blending by alpha masks the reflection along with the texture; otherwise it has to be done here.
         amount = t.math("MULTIPLY", 1.0 if blend == "ALPHA" else alpha, strength, -300, 620)
         amount.node.label = "Reflection Strength"
         if reflection.not_on_opaque:
             amount = t.math("MULTIPLY", amount, t.math("LESS_THAN", alpha, 0.999, -300, 780), -120, 620)
         # The console adds what the screen shows, not light.
-        shown = [t.add("ShaderNodeGamma", -300, y) for y in (420, 260)]
-        for node, value in zip(shown, (shine, colour)):
-            node.inputs["Gamma"].default_value = 1 / 2.2
-            put(value, node.inputs["Color"])
-        total, node = t.mix("ADD", amount, shown[1].outputs[0], shown[0].outputs[0], -120, 260)
+        total, node = t.mix("ADD", amount, t.gamma(colour, 1 / 2.2, -300, 260), t.gamma(shine, 1 / 2.2, -300, 420), -120, 260)
         node.label = "Reflection"
-        light = t.add("ShaderNodeGamma", 60, 260)
-        light.inputs["Gamma"].default_value = 2.2
-        t.link(total, light.inputs["Color"])
-        colour = light.outputs[0]
+        colour = t.gamma(total, 2.2, 60, 260)
 
     out = t.add("ShaderNodeOutputMaterial", 760, 0)
     if blend == "SUBTRACT":                                # darkens what is behind it

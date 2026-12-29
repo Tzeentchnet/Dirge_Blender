@@ -56,10 +56,7 @@ def new_mesh(name, positions, polygons, uv=None, colour=None, material_index=Non
         uv[:, 1] = 1.0 - uv[:, 1]                         # Blender counts V from the bottom
         mesh.uv_layers.new(name="UVMap").uv.foreach_set("vector", uv.ravel())
     if colour is not None:
-        layer = mesh.color_attributes.new("Color", "FLOAT_COLOR", "CORNER")
-        data = np.array(colour, np.float32)
-        data[:, :3] = linear(data[:, :3])
-        layer.data.foreach_set("color", data.ravel())
+        add_colour(mesh, "Color", colour)
     mesh.update(calc_edges=True)
     if normals is not None:
         mesh.polygons.foreach_set("use_smooth", np.ones(len(sizes), bool))
@@ -67,6 +64,14 @@ def new_mesh(name, positions, polygons, uv=None, colour=None, material_index=Non
         length = np.linalg.norm(n, axis=1, keepdims=True)
         mesh.normals_split_custom_set(np.where(length > 1e-6, n / np.maximum(length, 1e-6), 0.0))
     return mesh
+
+
+def add_colour(mesh, name, colour):
+    """Colour attribute from display values, one RGBA per corner."""
+    layer = mesh.color_attributes.new(name, "FLOAT_COLOR", "CORNER")
+    data = np.array(colour, np.float32)
+    data[:, :3] = linear(data[:, :3])
+    layer.data.foreach_set("color", data.ravel())
 
 
 def weld(positions, signature=None, step=1e-3):

@@ -375,7 +375,7 @@ Clips normally advance half a frame per 60 Hz tick, which makes **30 frames per 
 
 ## 9. Levels (`bmd`)
 
-**Checked** on all 452 parts: 197,580 draw objects with some 4.5 million triangles. 99.85% of them match the bounding box
+**Checked** on all 452 parts: 197,580 draw objects with some 4.5 million triangles. All of them match the bounding box
 stored with them to within one unit, and every texture they name is on the disc.
 
 | Offset | Type | Meaning |
@@ -411,7 +411,7 @@ at +0xC8. The mesh's u32 at +8 points to the list of draw objects.
 | Offset | Type | Meaning |
 |---|---|---|
 | +0x00 | f32[4] × 9 | Centre and 8 corners of the bounding box |
-| +0x94 | u16 | Flags: 0x01 two-sided, 0x02 blended, 0x0C blend mode, 0x100 fades between two textures |
+| +0x94 | u16 | Flags: 0x01 two-sided, 0x02 blended, 0x0C blend mode, 0x100 fades between two versions of its corners |
 | +0x96 | u8 | Environment |
 | +0x97 | u8 | Sorting bucket |
 | +0x98 | s16 | Texture slot, −1 = none |
@@ -419,7 +419,7 @@ at +0xC8. The mesh's u32 at +8 points to the list of draw objects.
 | +0xA8 | u8 | Alpha reference |
 | +0xA9 | u8 | Reflection: 0 none, 1 the map that all models share, 2 the second texture |
 | +0xAA | u8 | Visibility group; scripts can hide groups below 0x80 |
-| +0xAB | u8 | Second texture slot, to fade to or to reflect |
+| +0xAB | u8 | Second texture slot, read only for reflection 2 |
 | +0xB0 | | Packets |
 
 Blend modes: 0 normal transparency (`ALPHA 0x44`, `TEST 0x5300b | (aref << 4)`), 1 additive (`ALPHA 0x48`, `TEST 0x51001`),
@@ -432,11 +432,17 @@ A packet starts with the word `0x01000404` and ends with `MSCNT`. If another pac
 | Unpack | Content |
 |---|---|
 | V4-32 × 2 | The u16 at +0x0C has bit 0x20 = two-sided. The u32 at +0x14 has bit 0x8000 = triangle list |
-| V3-16 | Positions / 16. With `STMOD 2` each value adds to the previous one, starting from `STROW` |
+| V3-16, address 2 | Positions / 16. With `STMOD 2` each value adds to the previous one, starting from `STROW` |
 | V3-32 | Positions / 16 as 32-bit integers, for pieces too large for 16 bits |
 | V4-8, address 3 | Colour, 128 = neutral. The lighting is baked into it |
 | V2-16 | Texture coordinates / 4096 |
 | V4-8, address 5 | Normal, s8[3] / 127. Only in objects with a reflection |
+| V3-16, address 6 and V4-8, address 7 | Position and colour of the second version. Only in objects that fade (flag 0x100) |
+
+The game draws `first × (1 − fade) + second × fade`, for the position and for the colour with its alpha; the texture and its coordinates
+stay the same. The fade belongs to the node: 0 when the level is loaded, then set by the animation (+0x2A in section 10). 1,432 objects have
+the flag, all of them in nodes. The colours differ in 1,123 and the positions in 354, by up to 240 units
+(US program: 0x265330, and instruction 359 of the VU1 code at 0x461EC4).
 
 Without the list bit, every 4 vertices form a quad of the triangles (0,1,2) and (2,1,3). It is not a continuous strip. In the oldest
 version, packets with V2-32 coordinates hold plain floats for both positions and texture coordinates.
@@ -466,7 +472,7 @@ A track names a node (s16 at +0x10, −1 = none) and its curves (s16 each, −1 
 | +0x14 | Position x, y, z: tenths of a unit, **y and z negated** |
 | +0x1A | Rotation x, y, z: degrees, **y and z negated**, applied in the order x, y, z |
 | +0x26, +0x28 | Texture offset u, v; v negated |
-| +0x2A | Fade to the second texture, percent |
+| +0x2A | Fade to the second version of the corners, percent |
 
 A curve is a u16 key count, u16, then f32[4] keys: time, value, incoming and outgoing slope (cubic Hermite). Times are in frames at
 30 per second. Animations that do not play by themselves are started by scripts, for example when a door opens.
@@ -484,6 +490,7 @@ A curve is a u16 key count, u16, then f32[4] keys: time, value, incoming and out
 | Reflection | The formula above, with the normal in camera space. The sum is made of display values, so both parts are converted there and back |
 | One-sided character meshes | Materials with *Backface Culling*. Cycles ignores it, and there the two sides of cloth would mix, so they are moved 0.01 units (1 mm) apart |
 | Level quads | Quads that start on the game's own diagonal |
+| Level objects that fade | The first version is what you see at rest. Colours: a second colour attribute, *Color 2*, which the material mixes in by its *Crossfade* value. Positions: a shape key, *Crossfade*. The level animation drives both |
 | Visibility groups | Separate objects named `..._group` + number |
 
 Compared with the formulas above, bones in Blender 5.2 differ by less than 0.001 relative to the size of the model over

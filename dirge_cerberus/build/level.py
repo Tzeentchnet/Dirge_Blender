@@ -11,6 +11,9 @@ from . import common, materials
 
 ZONE, CHUNK, NODE = "dirge_zone", "dirge_chunk", "dirge_node"
 NORMAL = "dirge_normal"                # mesh attribute: the direction that a reflecting corner faces
+SECOND = "Color 2"                     # colour attribute and shape key: what an object fades to
+FADE_SHAPE = "Crossfade"
+WELD = 0.03
 
 DEFAULTS = {"scale": 0.1, "shading": "UNLIT", "animations": True, "weld": True,
             "environments": True, "occluders": False}
@@ -44,16 +47,17 @@ class Builder:
         """What makes two chains look alike."""
         first = level.textures[chain.slot] if 0 <= chain.slot < len(level.textures) else None
         second = None
-        if (chain.crossfade or chain.extra_pass == core.OWN_MAP) and chain.second < len(level.textures):
+        if chain.extra_pass == core.OWN_MAP and chain.second < len(level.textures):
             second = level.textures[chain.second]
         aref = chain.alpha_ref if chain.blend == core.ALPHA else None
         sort_bucket = chain.sort_bucket if chain.blend != core.OPAQUE else -1
-        return first, second, chain.blend, chain.two_sided, aref, sort_bucket, chain.extra_pass
+        fades = chain.crossfade and not np.array_equal(chain.colour, chain.second_colour)
+        return first, second, chain.blend, chain.two_sided, aref, sort_bucket, chain.extra_pass, fades
 
     def _material(self, key, private=None):
         """Material for a key; ``private`` names one that an animation will drive."""
         if (key, private) not in self._materials:
-            first, second, blend, two_sided, aref, sort_bucket, extra_pass = key
+            first, second, blend, two_sided, aref, sort_bucket, extra_pass, fades = key
             name = "%s_%s" % (self.label, "%02x" % first if first is not None else "plain")
             if second is not None:
                 name += "_%02x" % second
@@ -63,13 +67,15 @@ class Builder:
                 name += "_2s"
             if extra_pass:
                 name += "_env"
+            if fades:
+                name += "_fade"
             if private:
                 name = "%s_%s" % (name, private)
             shown = reflection = None
             if extra_pass == core.SHARED_MAP:
                 shown = materials.highlight(self.catalog.highlight())
             elif extra_pass == core.OWN_MAP and second is not None:
-                shown, second = self._image(second), None
+                shown = self._image(second)
             if shown is not None:
                 reflection = materials.Reflection(shown, core.SHINE, coloured=False, normal=NORMAL)
             raw_alpha = blend == core.ADD
@@ -78,15 +84,15 @@ class Builder:
             mat = materials.build(
                 name, self._image(first, raw_alpha=raw_alpha) if first is not None else None,
                 blend, self.options["shading"],
-                second=self._image(second, raw_alpha=raw_alpha) if second is not None else None,
+                second_colour=SECOND if fades else None,
                 reflection=reflection, two_sided=two_sided, scroll=private is not None,
                 alpha_scale=alpha_scale, alpha_ref=alpha_ref)
             if sort_bucket >= 0:
                 mat["dirge_sort_bucket"] = int(sort_bucket)
             if extra_pass:
                 mat["dirge_extra_pass"] = int(extra_pass)
-                if key[1] is not None:
-                    mat["dirge_second_texture"] = int(key[1])
+                if second is not None:
+                    mat["dirge_second_texture"] = int(second)
             self._materials[key, private] = mat
         return self._materials[key, private]
 
@@ -98,12 +104,15 @@ class Builder:
             return None
         made, used = {}, 0
         positions, uv, colour, normal, tris, quads, tri_mat, quad_mat = [], [], [], [], [], [], [], []
+        moved, second_colour = [], []
         for c in chains:
             slot = made.setdefault(self._key(level, c), len(made))
             positions.append(c.positions)
             uv.append(c.uv)
             colour.append(c.colour)
             normal.append(c.normal if c.normal is not None else np.zeros((len(c.positions), 3)))
+            moved.append(c.second_positions if c.crossfade else c.positions)
+            second_colour.append(c.second_colour if c.crossfade else c.colour)
             tris.append(c.triangles + used)
             quads.append(c.quads + used)
             tri_mat.append(np.full(len(c.triangles), slot))
@@ -112,10 +121,17 @@ class Builder:
         positions, uv, colour = (np.concatenate(a) for a in (positions, uv, colour))
         tris, quads = np.concatenate(tris).reshape(-1, 3), np.concatenate(quads).reshape(-1, 4)
         tri_mat, quad_mat = np.concatenate(tri_mat), np.concatenate(quad_mat)
+        moved, second_colour = np.concatenate(moved), np.concatenate(second_colour)
+        if np.array_equal(moved, positions):
+            moved = None
+        to = np.arange(len(positions))
         if self.options["weld"]:
-            positions, to = common.weld(positions, step=0.03)
-        else:
-            to = np.arange(len(positions))
+            # Points that part when the object fades stay apart.
+            apart = None if moved is None else np.round((moved - positions) / WELD).astype(np.int64)
+            welded, to = common.weld(positions, apart, step=WELD)
+            if moved is not None:
+                moved = moved[np.unique(to, return_index=True)[1]]
+            positions = welded
 
         # A quad may repeat a corner: draw it as the triangle it is, or not at all.
         q = to[quads]
@@ -132,10 +148,21 @@ class Builder:
         tris, tri_mat = tris[solid], tri_mat[solid]
 
         blocks, extra = common.split_doubles(len(positions), [to[tris], to[quads]])
-        positions = np.concatenate([positions, positions[extra]]) if len(extra) else positions
+        if len(extra):
+            positions = np.concatenate([positions, positions[extra]])
+            moved = None if moved is None else np.concatenate([moved, moved[extra]])
         corners = np.concatenate([tris.ravel(), quads.ravel()])
         mesh = common.new_mesh(name, common.points(positions, self.scale), blocks,
                                uv[corners], colour[corners], np.concatenate([tri_mat, quad_mat]))
+        if any(key[-1] for key in made):
+            common.add_colour(mesh, SECOND, second_colour[corners])
+        if moved is not None:
+            holder = bpy.data.objects.new(name, mesh)      # shape keys can only be added through an object
+            holder.shape_key_add(name="Basis", from_mix=False)
+            shape = holder.shape_key_add(name=FADE_SHAPE, from_mix=False)
+            shape.value = 0.0
+            shape.data.foreach_set("co", common.points(moved, self.scale).astype(np.float32).ravel())
+            bpy.data.objects.remove(holder)
         if any(c.normal is not None for c in chains):
             # Blender's custom normals would change the shading of the rest of the mesh as well.
             layer = mesh.attributes.new(NORMAL, "FLOAT_VECTOR", "CORNER")
@@ -191,6 +218,8 @@ class Builder:
                 private = "%02x_s%02d" % (number, i)
                 used = [m for (_key, p), m in self._materials.items() if p == private]
                 self._scroll("%s_s%02d" % (name, i), tracks, used)
+                self._fade("%s_f%02d" % (name, i), tracks, [m.shape_keys for (p, _c), m in shared.items()
+                                                            if p == private and m is not None and m.shape_keys])
         if self.options.get("environments", True) and not self._env_imported and level.environments:
             out += self._import_environment(level.environments[0])
             self._env_imported = True
@@ -303,6 +332,18 @@ class Builder:
                             common.hermite_curve(bag, path, index, curve, factor, 1,
                                                  animation.loop and animation.autoplay)
                 self._attach(tree, action, slot, animation, label)
+
+    def _fade(self, name, tracks, used):
+        """Drive the shape keys of the meshes of one set."""
+        for animation, track in tracks:
+            if not used or track.blend is None:
+                continue
+            label = "%s_a%02d" % (name, animation.index)
+            action, slot, bag = common.new_action(label, "KEY", FADE_SHAPE)
+            common.hermite_curve(bag, 'key_blocks["%s"].value' % FADE_SHAPE, 0, track.blend, 0.01, 1,
+                                 animation.loop and animation.autoplay)
+            for keys in used:
+                self._attach(keys, action, slot, animation, label)
 
     @staticmethod
     def _attach(owner, action, slot, animation, label):

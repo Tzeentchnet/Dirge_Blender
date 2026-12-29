@@ -403,6 +403,45 @@ class TestLevelEnhancements(unittest.TestCase):
             else:
                 np.testing.assert_allclose(c.normal, [[0, -1, 0], [1, 0, 0], [0, 0, -1]])
 
+    def test_two_versions(self):
+        """An object that fades stores every corner twice; the first version is the one at rest."""
+        def unpack(kind, address, data):
+            data = np.asarray(data)
+            return struct.pack("<I", kind << 24 | len(data) << 16 | address) + data.tobytes()
+
+        def packet(first, second):
+            out = struct.pack("<I", 0x01000404) + unpack(0x6C, 0, np.array([[0] * 4, [0, 0x8000, 0, 0]], "<u4"))
+            for address, version in ((2, first), (6, second)):
+                if version is not None:
+                    corners, grey, steps = version
+                    row = struct.pack("<I4i", 0x30 << 24, *corners[0], 0) + struct.pack("<I", 0x05 << 24 | 2) if steps else b""
+                    data = np.diff(corners, axis=0, prepend=corners[:1]) if steps else np.array(corners)
+                    out += row + unpack(0x69, address, data.astype("<i2")) + b"\0\0"
+                    out += struct.pack("<I", 0x05 << 24)
+                    out += unpack(0x6E, address + 1, np.array([[grey, grey, grey, 128]] * 3, np.uint8))
+                if address == 2:
+                    out += unpack(0x65, 4, np.zeros((3, 2), "<i2"))
+            return out + struct.pack("<I", 0x17 << 24)
+
+        here, there = [[16, 0, 0], [32, 0, 0], [16, 0, 16]], [[16, 160, 0], [48, 160, 0], [16, 160, 16]]
+        for flags, second, steps in ((0x100, True, False), (0x100, True, True), (0x100, False, False), (0, False, False)):
+            with self.subTest(flags=flags, second=second, steps=steps):
+                head, problems = bytearray(0x100 + 0xB0), []
+                struct.pack_into("<I", head, 0x100 + 0xA4, 0x100)
+                struct.pack_into("<H", head, 0x100 + 0x94, flags)
+                one = packet((here, 40, steps), (there, 200, steps) if second else None)
+                c = level._chain(bytes(head) + one * 2, 0, 0x100, problems)        # two packets
+                self.assertEqual(c.crossfade, flags > 0)
+                np.testing.assert_allclose(c.positions * 16, here * 2)
+                np.testing.assert_allclose(c.colour[:, 0] * 128, 40)
+                self.assertEqual(len(problems), 2 * (flags > 0 and not second))
+                if not flags:
+                    self.assertIsNone(c.second_positions)
+                    self.assertIsNone(c.second_colour)
+                else:                                      # without a second version it stays as it is
+                    np.testing.assert_allclose(c.second_positions * 16, (there if second else here) * 2)
+                    np.testing.assert_allclose(c.second_colour[:, 0] * 128, 200 if second else 40)
+
     def test_after_mscnt_mpg_direct_v45(self):
         # Build packet: MPG (2 qw = 16B) + DIRECT (1 qw = 16B) + V4-5 (2 elems = 4B) + MSCNT
         pkt = bytearray()

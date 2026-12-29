@@ -520,7 +520,9 @@ class Reflections(Case):
                                  for n in m.node_tree.nodes if n.type == "TEX_IMAGE"), key)
 
     def test_colours(self):
-        """Rendered colours are those of the console: texture + map x strength x alpha of the texture."""
+        """Rendered colours are those of the console: texture + map x strength x alpha of the texture.
+
+        Vertex colours that fade to others do so in display values too."""
         def picture(name, *rows):
             pixels = np.array(rows, np.uint8).repeat(8, 0).repeat(8, 1)
             return materials.image(texture.Image(name, pixels, 0), "test/" + name, name)
@@ -540,19 +542,31 @@ class Reflections(Case):
             (solid, (even, 0.4), 0.5, None, (base + shine * 0.4) * 0.5),
             (solid, (even, 0.4, False, False), 0.5, None, base * 0.5 + shine * 0.4),
             (solid, (corner, 1.0), 1.0, up_right, base + turned),
-            (solid, (corner, 1.0, False, True, "own"), 1.0, None, base + turned))
+            (solid, (corner, 1.0, False, True, "own"), 1.0, None, base + turned),
+            (solid, None, (0.4, 1.6, 0.0), None, base * 0.4),
+            (solid, None, (0.4, 1.6, 0.5), None, base),        # mixed as light it would be a fifth brighter
+            (solid, None, (0.4, 1.6, 1.0), None, base * 1.6),
+            (solid, (even, 0.4), (0.4, 1.6, 0.25), None, (base + shine * 0.4) * 0.7),
+            (solid, None, (1.0, 1.0, 0.25, 0.2), None, base))  # and fades to an alpha of 0.2
         scene = bpy.context.scene
         for i, (surface, reflection, grey, normal, _expected) in enumerate(cases):
+            grey, *others = grey if isinstance(grey, tuple) else (grey,)      # colour to fade to, and how far
             mesh = bpy.data.meshes.new("quad")
             mesh.from_pydata([(i, 0, 0), (i + 1, 0, 0), (i + 1, 1, 0), (i, 1, 0)], [], [(0, 1, 2, 3)])
             mesh.uv_layers.new(name="UVMap")
             mesh.color_attributes.new("Color", "FLOAT_COLOR", "CORNER").data.foreach_set(
                 "color", [*[grey ** 2.2] * 3, 1.0] * 4)
+            if others:
+                mesh.color_attributes.new("Other", "FLOAT_COLOR", "CORNER").data.foreach_set(
+                    "color", [*[others[0] ** 2.2] * 3, others[2] if others[2:] else 1.0] * 4)
             mesh.attributes.new("own", "FLOAT_VECTOR", "CORNER").data.foreach_set("vector", [*up_right] * 4)
             if normal is not None:
                 mesh.normals_split_custom_set([normal] * 4)
-            mesh.materials.append(materials.build("quad", surface, shading="UNLIT",
-                                                  reflection=materials.Reflection(*reflection)))
+            mesh.materials.append(materials.build("quad", surface, "ALPHA" if others[2:] else "OPAQUE", "UNLIT",
+                                                  second_colour="Other" if others else None,
+                                                  reflection=materials.Reflection(*reflection) if reflection else None))
+            if others:
+                mesh.materials[0].node_tree.nodes["Crossfade"].outputs[0].default_value = others[1]
             scene.collection.objects.link(bpy.data.objects.new("quad", mesh))
         camera = bpy.data.objects.new("camera", bpy.data.cameras.new("camera"))
         scene.collection.objects.link(camera)
@@ -563,14 +577,19 @@ class Reflections(Case):
         render.engine, render.resolution_x, render.resolution_y = "BLENDER_EEVEE", 16 * len(cases), 16
         scene.eevee.taa_render_samples = 4
         scene.view_settings.view_transform = "Standard"
+        render.film_transparent = True
+        self.addCleanup(setattr, render, "film_transparent", False)
         with tempfile.TemporaryDirectory() as folder:
             render.filepath = os.path.join(folder, "quads.png")
             bpy.ops.render.render(write_still=True)
             image = bpy.data.images.load(render.filepath)
-            pixels = np.array(image.pixels[:]).reshape(16, -1, 4)[..., :3] * 255
+            pixels = np.array(image.pixels[:]).reshape(16, -1, 4) * 255
         for i, case in enumerate(cases):
             # The nodes use a plain 2.2 curve, which differs a little from the screen's in the dark.
-            np.testing.assert_allclose(pixels[8, 16 * i + 8], case[-1], atol=7, err_msg="case %d" % i)
+            np.testing.assert_allclose(pixels[8, 16 * i + 8, :3], case[-1], atol=7, err_msg="case %d" % i)
+            fade = case[2][2:] if isinstance(case[2], tuple) else ()
+            shown = pixels[2:14, 16 * i + 2:16 * i + 14, 3].mean() / 255       # Eevee dithers transparency
+            self.assertAlmostEqual(shown, 1 + (fade[1] - 1) * fade[0] if fade[1:] else 1, delta=0.05, msg="case %d" % i)
 
 
 class Levels(Case):
@@ -613,6 +632,75 @@ class Levels(Case):
                             if mesh.materials[f.material_index].use_backface_culling:
                                 self.assertGreater(got @ f.normal, 0)
                 self.assertGreater(corners, 30)
+
+    def test_two_versions(self):
+        """An object that fades shows its first colours and shape, and has the second ones to fade to."""
+        for zone, part, autoplay, shapes, fading in ((128, 3, True, 4, 3), (142, 0, False, 11, 9)):
+            with self.subTest(zone=zone):
+                self.setUp()
+                bpy.ops.dirge.import_level(zone=zone, parts=str(part))
+                level, animations = session.current().level(zone, part)
+                scene, seen = bpy.context.scene, [0, 0]
+                for o in (o for o in bpy.data.objects if "dirge_node" in o):
+                    chains, mesh = level.nodes[o["dirge_node"]].chains, o.data
+                    fades = any(c.crossfade for c in chains)
+                    for m in mesh.materials:
+                        if "dirge_reflection" not in m:        # there is no second picture
+                            self.assertLess(sum(n.type == "TEX_IMAGE" for n in m.node_tree.nodes), 2, m.name)
+                    if not fades:
+                        self.assertIsNone(mesh.shape_keys)
+                        self.assertNotIn("Color 2", mesh.color_attributes)
+                        continue
+                    tracks = [(a, t.blend) for a in animations for t in a.tracks
+                              if t.node == o["dirge_node"] and t.blend is not None]
+                    self.assertTrue(tracks and all(a.autoplay == autoplay for a, _b in tracks))
+
+                    def display(light):
+                        light = np.array(light).clip(0)
+                        return np.where(light <= 0.0031308, light * 12.92, 1.055 * light ** (1 / 2.4) - 0.055)
+
+                    def corners(second):
+                        """Position, texture coordinates and colour of every corner, from the file and from Blender."""
+                        pick = [(c.second_positions, c.uv, c.second_colour) if second and c.crossfade else
+                                (c.positions, c.uv, c.colour) for c in chains]
+                        want = np.concatenate([np.c_[common.points(p, 0.1), u, k] for p, u, k in pick])
+                        moves, name = second and mesh.shape_keys, "Color 2" if second and "Color 2" in mesh.color_attributes else "Color"
+                        points = [p.co for p in mesh.shape_keys.key_blocks["Crossfade"].data] if moves else [v.co for v in mesh.vertices]
+                        got = np.array([(*points[l.vertex_index], u.uv[0], 1 - u.uv[1], *display(k.color[:3]), k.color[3])
+                                        for l, u, k in zip(mesh.loops, mesh.uv_layers[0].data, mesh.color_attributes[name].data)])
+                        return want, got
+
+                    sides = [corners(False), corners(True)]
+                    want, got = (np.concatenate(s, 1) for s in zip(*sides))
+                    for corner in np.unique(got, axis=0):
+                        self.assertLess(np.abs(want - corner).max(1).min(), 5e-3, o.name)
+                    moves = bool(np.abs(sides[0][0][:, :3] - sides[1][0][:, :3]).max() > 0)
+                    changes = bool(np.abs(sides[0][0][:, 5:] - sides[1][0][:, 5:]).max() > 0)
+                    self.assertEqual((moves, changes), (mesh.shape_keys is not None, "Color 2" in mesh.color_attributes), o.name)
+                    mixers = [m.node_tree for m in mesh.materials if "Crossfade" in m.node_tree.nodes]
+                    self.assertEqual(bool(mixers), changes, o.name)
+                    seen[0] += moves
+                    seen[1] += changes
+
+                    for frame in (0, 20, 45):
+                        scene.frame_set(1 + frame)
+                        graph = bpy.context.evaluated_depsgraph_get()
+                        fade = 0.0
+                        if autoplay:
+                            keys = np.array(tracks[0][1])
+                            i = min(max(np.searchsorted(keys[:, 0], frame % keys[-1, 0], "right") - 1, 0), len(keys) - 2)
+                            (t0, v0, _i, m0), (t1, v1, m1, _o) = keys[i], keys[i + 1]
+                            s = (frame % keys[-1, 0] - t0) / (t1 - t0)
+                            fade = ((2 * s ** 3 - 3 * s * s + 1) * v0 + (s ** 3 - 2 * s * s + s) * (t1 - t0) * m0
+                                    + (3 * s * s - 2 * s ** 3) * v1 + (s ** 3 - s * s) * (t1 - t0) * m1) / 100
+                        for tree in mixers:
+                            self.assertAlmostEqual(tree.evaluated_get(graph).nodes["Crossfade"].outputs[0].default_value, fade, 3)
+                        if moves:
+                            shown = np.array([v.co for v in o.evaluated_get(graph).data.vertices])
+                            ends = [np.array([p.co for p in k.data]) for k in mesh.shape_keys.key_blocks]
+                            np.testing.assert_allclose(shown, ends[0] * (1 - fade) + ends[1] * fade, atol=2e-2)
+                self.assertGreaterEqual(seen, [shapes, fading])
+                print(zone, part, seen)
 
     def test_collision(self):
         for zone in (128, 146):                                # the second repeats a face
