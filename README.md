@@ -34,6 +34,10 @@ Everything below was imported with this add-on and rendered in Blender. Only the
 
 ![Four close-ups of Shelke with the faces of cutscenes: crying out, angry, sad and with a slight smile](docs/images/shelke_expressions.webp)
 
+The same for Vincent and Yuffie
+
+![Vincent shouting and in pain, above Yuffie laughing and pouting, as close-ups with the faces of cutscenes](docs/images/vincent_yuffie_expressions.webp)
+
 **Weapons and props**, not to scale
 
 ![Twelve models, among them Cerberus, Death Penalty, a jukebox and a tanker truck](docs/images/weapons_and_props.jpg)
@@ -105,7 +109,8 @@ The panel works the same way, with these differences:
   `face_smile`, and can be keyed like any other.
 
 For the faces of whole scenes, choose *Cutscenes* above the list of animations and import clips whose names contain `sk` for Shelke,
-`vn` for Vincent or `yf` for Yuffie. The pictures of Shelke in the gallery are from `cr612sk`, `wrc12sk`, `dg602sk` and `md502sk`.
+`vn` for Vincent or `yf` for Yuffie. The pictures in the gallery are from `cr612sk`, `wrc12sk`, `dg602sk` and `md502sk`,
+and from `md416vn`, `sr0614vn`, `crb01yf` and `w20206yf`, the last four imported without *Reflections*.
 
 **Levels.** Choose a zone and its parts. Moving pieces that a script starts in the game, such as doors, get a muted NLA track: unmute it to
 play the movement. Objects named `..._group` + number are pieces that the game shows only at certain times.
